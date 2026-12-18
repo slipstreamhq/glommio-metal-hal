@@ -1,0 +1,24 @@
+[package]
+name         = "glommio-metal-hal"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/glommio-metal-hal"
+readme       = "README.md"
+description  = "Pure-Rust #![no_std] bare-metal Hardware Abstraction Layer (UEFI, hugepage paging, ACPI MADT/SRAT/MCFG, per-core slab & DMA allocators, calibrated TSC clock, GS_BASE/TPIDR_EL1 per-CPU slot, Dekker IPI wakeups) for Glommio."
+keywords     = ["glommio", "bare-metal", "unikernel", "no-std", "hal"]
+categories   = ["embedded", "hardware-support", "memory-management", "no-std", "os"]
+
+[features]
+default = ["alloc"]
+alloc   = []
+
+[dependencies]
+
+[lints.rust]
+missing_docs                 = "warn"
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn       = "deny"
+unexpected_cfgs              = { level = "warn", check-cfg = ['cfg(loom)'] }
