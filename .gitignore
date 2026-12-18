@@ -2,6 +2,8 @@
 Cargo.lock
 qemu-smoke/target
 qemu-smoke/Cargo.lock
+shardheap-bridge/target
+shardheap-bridge/Cargo.lock
 *.img
 *.efi
 *.log

@@ -51,6 +51,29 @@ jobs:
           cargo doc --no-default-features --no-deps
           cargo doc --no-deps
 
+  shardheap-bridge:
+    name: Shardheap Bare-Metal Bridge (Rust 1.100+)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-none, x86_64-unknown-uefi, aarch64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: shardheap-bridge -> shardheap-bridge/target
+      - name: Test, cross-target check, clippy, and docs
+        working-directory: shardheap-bridge
+        run: |
+          cargo fmt --all -- --check
+          cargo test
+          cargo check --target x86_64-unknown-none
+          cargo check --target x86_64-unknown-uefi
+          cargo check --target aarch64-unknown-none
+          cargo clippy --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
   qemu-smoke:
     name: Live QEMU + OVMF x86_64 UEFI Smoke Boot
     runs-on: ubuntu-latest

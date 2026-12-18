@@ -1,0 +1,18 @@
+[package]
+name = "glommio-metal-shardheap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0 OR MIT"
+description = "Bare-metal shardheap backend over glommio-metal-hal (PhysFrameAllocator, PerCpuBlock, and calibrated TSC)"
+repository = "https://github.com/slipstreamhq/glommio-metal-hal"
+keywords = ["no-std", "bare-metal", "allocator", "shardheap", "glommio"]
+categories = ["no-std", "memory-management", "hardware-support"]
+
+[features]
+default = ["alloc"]
+alloc = ["glommio-metal-hal/alloc", "shardheap/alloc"]
+
+[dependencies]
+glommio-metal-hal = { path = "..", default-features = false }
+shardheap = { git = "https://github.com/dahankzter/shardheap.git", rev = "bf31ec6", default-features = false }

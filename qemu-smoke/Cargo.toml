@@ -2,12 +2,13 @@
 name         = "glommio-metal-smoke"
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 license      = "Apache-2.0 OR MIT"
 publish      = false
 
 [dependencies]
 glommio-metal-hal = { path = "..", default-features = false }
+glommio-metal-shardheap = { path = "../shardheap-bridge" }
 
 [profile.dev]
 panic = "abort"

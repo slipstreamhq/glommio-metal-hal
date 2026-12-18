@@ -11,7 +11,16 @@
 #![no_std]
 #![no_main]
 
-use core::{alloc::Layout, fmt::Write as _, panic::PanicInfo, ptr, slice};
+extern crate alloc;
+
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
+use core::{
+    alloc::{Allocator, Layout},
+    fmt::Write as _,
+    mem::MaybeUninit,
+    panic::PanicInfo,
+    ptr, slice,
+};
 
 use glommio_metal_hal::{
     DirectMapFrameProvider,
@@ -28,9 +37,18 @@ use glommio_metal_hal::{
     frame_alloc::{FrameError, PhysFrameAllocator},
     paging::{PageFlags, PageTableMapper},
     per_cpu::PerCpuBlock,
-    slab::{DmaPool, RemoteFreeQueue, ShardHeap, slab_owner_core},
+    slab::{DmaPool, PageProvider, RemoteFreeQueue, ShardHeap, slab_owner_core},
+    tsc::TscCalibration,
     uefi_abi::{Handle, Status, SystemTable, parse_uefi_memory_map},
 };
+use glommio_metal_shardheap::{
+    install as install_shardheap, install_clock as install_shardheap_clock,
+    shardheap::{Arena, HugePages, LocalHeap, ShardAlloc, StackArena},
+    with_frame_provider,
+};
+
+#[global_allocator]
+static GLOBAL_ALLOC: ShardAlloc = ShardAlloc::new();
 
 /// QEMU `isa-debug-exit` code (`(0x10 << 1) | 1 == 33` -> success).
 const EXIT_SUCCESS_CODE: u32 = 0x10;
@@ -312,7 +330,116 @@ pub unsafe extern "efiapi" fn efi_main(
     assert_eq!(BSP_PER_CPU.swap_executor_context(0xDEAD_BEEF), 0);
     assert_eq!(BSP_PER_CPU.executor_context(), 0xDEAD_BEEF);
 
-    // 8. Verify RDTSC + CR3 + CPUID capabilities.
+    // 8. Wire `shardheap` into `glommio-metal-hal` (`PhysFrameAllocator` + `%gs:0`
+    //    `PerCpuBlock::alloc_shard_ptr` + TSC clock) and exercise `#[global_allocator]`
+    //    (`Vec`, `Box`, `String`, `BTreeMap`) plus `LocalHeap`, `with_region`,
+    //    `Arena`, `Reap`, and `StackArena` live on bare-metal physical RAM.
+    // SAFETY: UEFI identity-maps RAM below 4 GiB writable, `BSP_PER_CPU` is bound
+    // in `IA32_GS_BASE`, and execution is single-threaded with interrupts masked.
+    unsafe {
+        install_shardheap(frames, direct_map, None);
+    }
+    let cal = calibrate_tsc_from_cpuid()
+        .unwrap_or_else(|| TscCalibration::from_hz(2_000_000_000).unwrap());
+    assert!(install_shardheap_clock(cal, rdtsc()));
+
+    // 8a. Global `alloc` collections through `#[global_allocator] ShardAlloc`.
+    {
+        let mut v: Vec<u64> = Vec::new();
+        for i in 0..4096u64 {
+            v.push(i.wrapping_mul(31));
+        }
+        assert_eq!(v.len(), 4096);
+        assert_eq!(v[4095], 4095 * 31);
+
+        let boxed = Box::new([0xA5u8; 4096]);
+        assert_eq!(boxed[0], 0xA5);
+        assert_eq!(boxed[4095], 0xA5);
+
+        let mut s = String::from("glommio-metal-hal + ");
+        s.push_str("shardheap");
+        assert_eq!(s.as_str(), "glommio-metal-hal + shardheap");
+
+        let mut map = BTreeMap::new();
+        for k in 0..64u32 {
+            map.insert(k, k * k);
+        }
+        assert_eq!(map.get(&63), Some(&3969));
+        assert!(ShardAlloc::stats().allocated_bytes >= 32_768);
+    }
+    let gs_shard_ptr = BSP_PER_CPU.alloc_shard_ptr();
+    assert_ne!(
+        gs_shard_ptr, 0,
+        "ShardAlloc must record its per-CPU shard pointer in PerCpuBlock"
+    );
+
+    // 8b. Explicit `!Send` `LocalHeap`, `Arena`, `Reap`, and `StackArena`.
+    {
+        let local = LocalHeap::new();
+        let mut lv: Vec<u64, &LocalHeap> = Vec::new_in(&local);
+        for i in 0..1024u64 {
+            lv.push(i + 1);
+        }
+        assert_eq!(lv.iter().sum::<u64>(), 1024 * 1025 / 2);
+
+        let arena = Arena::new_in(&local);
+        let ab = arena
+            .allocate(Layout::from_size_align(512, 64).unwrap())
+            .expect("Arena alloc");
+        assert_eq!(ab.as_ptr().cast::<u8>().addr() % 64, 0);
+
+        let reap = local.reap();
+        let rb = reap
+            .allocate(Layout::from_size_align(256, 16).unwrap())
+            .expect("Reap alloc");
+        // SAFETY: allocated from `reap` above.
+        unsafe { reap.deallocate(rb.cast(), Layout::from_size_align(256, 16).unwrap()) };
+
+        let mut stack_buf = [MaybeUninit::<u8>::uninit(); 256];
+        let stack_arena = StackArena::with_fallback(&mut stack_buf, &local);
+        let s_in = stack_arena
+            .allocate(Layout::from_size_align(128, 8).unwrap())
+            .expect("StackArena in-buffer alloc");
+        assert!(stack_arena.contains(s_in.as_ptr().cast()));
+        let s_spill = stack_arena
+            .allocate(Layout::from_size_align(512, 8).unwrap())
+            .expect("StackArena fallback alloc");
+        assert!(!stack_arena.contains(s_spill.as_ptr().cast()));
+        // SAFETY: allocated from `stack_arena` above.
+        unsafe {
+            stack_arena.deallocate(s_spill.cast(), Layout::from_size_align(512, 8).unwrap());
+            stack_arena.deallocate(s_in.cast(), Layout::from_size_align(128, 8).unwrap());
+        }
+    }
+
+    // 8c. Fixed DMA-pinnable 4 MiB region via `LocalHeap::with_region`.
+    {
+        let reg_heap = LocalHeap::with_region(4 << 20, HugePages::Auto)
+            .expect("LocalHeap::with_region(4 MiB)");
+        let mut dma_vec: Vec<u8, &LocalHeap> = Vec::with_capacity_in(65_536, &reg_heap);
+        dma_vec.resize(65_536, 0xCC);
+        assert!(reg_heap.in_region(dma_vec.as_ptr()));
+        assert_eq!(dma_vec[65_535], 0xCC);
+    }
+
+    // 8d. Shared frame pool still serves kernel physical page requests cleanly.
+    let shared_frame_ok = with_frame_provider(|p| {
+        let (virt, phys) = p.alloc_pages(2).expect("shared frame alloc");
+        assert!(phys.is_aligned(PAGE_SIZE_4K));
+        // SAFETY: active 2-page allocation from `p`.
+        unsafe { p.free_pages(virt, phys, 2) };
+        true
+    });
+    assert_eq!(shared_frame_ok, Some(true));
+
+    ShardAlloc::maintain();
+    ShardAlloc::trim();
+    let _ = writeln!(
+        serial,
+        "[hal-smoke] shardheap GlobalAlloc + LocalHeap + Region(4MiB) + Arena + Reap + StackArena OK (gs_shard={gs_shard_ptr:#x})"
+    );
+
+    // 9. Verify RDTSC + CR3 + CPUID capabilities.
     let t0 = rdtsc();
     let t1 = rdtsc();
     assert!(t1 >= t0, "RDTSC went backwards");

@@ -19,6 +19,16 @@ Zero external dependencies. Compiles for `x86_64-unknown-none`, `x86_64-unknown-
 - **`uefi_abi`**: Minimal zero-dependency UEFI 2.x ABI definitions (`SystemTable`, `BootServices`, `ConfigurationTable`, `MemoryDescriptor`, `MemoryType`).
 - **`arch::x86_64`** & **`arch::aarch64`**: Audited architecture primitives (`rdtsc`/`rdtscp`, CPUID, `GS_BASE`, `CR3`/`INVLPG`, xAPIC/x2APIC, `sti; hlt`, `rdrand`/`rdseed`, COM1 16550 UART, QEMU `isa-debug-exit`, `CNTVCT_EL0`/`CNTFRQ_EL0`, `TPIDR_EL1`, `WFI`/`WFE`/`SEV`, PSCI, PL011 UART).
 
+## `shardheap` Integration (`shardheap-bridge/`)
+
+The companion crate `glommio-metal-shardheap` (in `shardheap-bridge/`, Rust 1.100+) wires [`shardheap`](https://github.com/dahankzter/shardheap) (`LocalHeap`, `LocalHeap::with_region`, `Arena`, `Reap`, `StackArena`, and `#[global_allocator] ShardAlloc`) directly onto `glommio-metal-hal`:
+
+- Page mapping (`map_aligned` / `unmap`) via a spin-locked `PhysFrameAllocator` + `DirectMapOffset` (shared with kernel page tables and DMA pools via `with_frame_provider`).
+- Per-CPU shard record slot via `%gs:0` (`IA32_GS_BASE` on `x86_64`) or `TPIDR_EL1` (`aarch64`) inside `PerCpuBlock::alloc_shard_ptr`.
+- Lock-free monotonic purge clock via `TscCalibration`.
+
+The core `glommio-metal-hal` crate itself keeps zero external dependencies and MSRV 1.92.
+
 ## Verification
 
 ```bash
