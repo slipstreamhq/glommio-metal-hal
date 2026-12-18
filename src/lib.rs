@@ -28,6 +28,7 @@ pub mod frame_alloc;
 pub mod ipi;
 pub mod memory_map;
 pub mod paging;
+pub mod paging_aarch64;
 pub mod pe;
 pub mod per_cpu;
 pub mod slab;

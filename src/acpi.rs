@@ -1,6 +1,7 @@
-//! Zero-allocation, checksum-verified pure-Rust ACPI 1.0/2.0 table parser for
-//! RSDP, RSDT/XSDT, MADT (SMP cores + xAPIC/x2APIC + IO-APIC), SRAT (NUMA CPU
-//! and memory affinity), and MCFG (PCIe ECAM regions).
+//! Zero-allocation, checksum-verified pure-Rust ACPI 1.0/2.0+ table parser for
+//! RSDP, RSDT/XSDT, MADT (x86 xAPIC/x2APIC/IO-APIC and ARM64 GICC/GICD/GICR),
+//! SRAT (NUMA CPU and memory affinity), MCFG (PCIe ECAM regions), SPCR
+//! (serial console MMIO), and FADT (ARM64 PSCI conduit flags).
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +16,25 @@ pub const MAX_IO_APICS: usize = 16;
 
 /// Maximum number of interrupt source overrides recorded inline in [`MadtInfo`].
 pub const MAX_ISO_ENTRIES: usize = 32;
+
+/// Maximum number of ARM64 GIC Redistributor discovery ranges recorded inline
+/// in [`MadtInfo`] / [`CpuTopology`].
+pub const MAX_GICR_RANGES: usize = 16;
+
+/// Packs an ARM64 64-bit `MPIDR_EL1` affinity value (`Aff3[39:32]`,
+/// `Aff2[23:16]`, `Aff1[15:8]`, `Aff0[7:0]`) losslessly into the 32-bit
+/// `GICR_TYPER.Affinity_Value` / `apic_id` representation.
+#[inline]
+pub const fn pack_mpidr_u32(mpidr: u64) -> u32 {
+    ((((mpidr >> 32) & 0xFF) << 24) | (mpidr & 0x00FF_FFFF)) as u32
+}
+
+/// Unpacks a 32-bit packed ARM64 affinity identifier back into the 64-bit
+/// `MPIDR_EL1` affinity bits (`Aff3[39:32] | Aff2[23:16] | Aff1[15:8] | Aff0[7:0]`).
+#[inline]
+pub const fn unpack_mpidr_u32(packed: u32) -> u64 {
+    (((packed as u64) & 0xFF00_0000) << 8) | ((packed as u64) & 0x00FF_FFFF)
+}
 
 /// Maximum number of NUMA memory affinity ranges recorded inline in [`SratInfo`].
 pub const MAX_SRAT_MEM_RANGES: usize = 64;
@@ -202,17 +222,33 @@ pub fn parse_root_sdt_entries(bytes: &[u8], out: &mut [PhysAddr]) -> Result<usiz
     Ok(count)
 }
 
-/// Processor Local APIC / x2APIC entry discovered in the MADT.
+/// Processor Local APIC / x2APIC / ARM64 GICC entry discovered in the MADT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MadtCpu {
-    /// Hardware APIC or x2APIC identifier.
+    /// Hardware APIC / x2APIC identifier (x86_64) or packed 32-bit MPIDR
+    /// affinity (`pack_mpidr_u32(mpidr)` on aarch64).
     pub apic_id: u32,
+    /// Full 64-bit ARM64 `MPIDR` affinity value (`0` on x86_64).
+    pub mpidr: u64,
+    /// Optional per-CPU GICv3/v4 Redistributor base address from MADT GICC.
+    pub gicr_base_addr: Option<PhysAddr>,
     /// ACPI processor UID.
     pub acpi_uid: u32,
     /// `true` if the CPU is enabled or online-capable.
     pub usable: bool,
     /// `true` if discovered via a Type 9 x2APIC record.
     pub is_x2apic: bool,
+    /// `true` if discovered via an ARM64 Type 11 GICC record.
+    pub is_gicc: bool,
+}
+
+/// ARM64 GICv3/v4 Redistributor (GICR) discovery range from MADT Type 14.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GicRedistributorRange {
+    /// Physical MMIO base address of the redistributor range.
+    pub base_addr: PhysAddr,
+    /// Total length of the discovery range in bytes.
+    pub len: u32,
 }
 
 /// IO-APIC descriptor from the MADT.
@@ -247,12 +283,18 @@ pub struct MadtInfo {
     pub local_apic_addr: PhysAddr,
     /// Whether legacy dual-8259 PICs are installed (`flags & 1 != 0`).
     pub has_legacy_pic: bool,
+    /// Optional ARM64 GIC Distributor (GICD) physical MMIO base address (Type 12).
+    pub gicd_addr: Option<PhysAddr>,
+    /// ARM64 GIC architecture version from MADT GICD (`3` = GICv3, `4` = GICv4).
+    pub gic_version: u8,
     cpus: [MadtCpu; MAX_CPUS],
     cpu_count: usize,
     io_apics: [IoApicInfo; MAX_IO_APICS],
     io_apic_count: usize,
     isos: [InterruptSourceOverride; MAX_ISO_ENTRIES],
     iso_count: usize,
+    gicr_ranges: [GicRedistributorRange; MAX_GICR_RANGES],
+    gicr_range_count: usize,
 }
 
 impl MadtInfo {
@@ -269,6 +311,11 @@ impl MadtInfo {
     /// All Interrupt Source Overrides listed in the MADT.
     pub fn interrupt_overrides(&self) -> &[InterruptSourceOverride] {
         &self.isos[..self.iso_count]
+    }
+
+    /// All ARM64 GIC Redistributor discovery ranges listed in the MADT.
+    pub fn gicr_ranges(&self) -> &[GicRedistributorRange] {
+        &self.gicr_ranges[..self.gicr_range_count]
     }
 }
 
@@ -287,12 +334,16 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, AcpiError> {
     let mut info = MadtInfo {
         local_apic_addr: PhysAddr::new(lapic32),
         has_legacy_pic: (madt_flags & 1) != 0,
+        gicd_addr: None,
+        gic_version: 0,
         cpus: [MadtCpu::default(); MAX_CPUS],
         cpu_count: 0,
         io_apics: [IoApicInfo::default(); MAX_IO_APICS],
         io_apic_count: 0,
         isos: [InterruptSourceOverride::default(); MAX_ISO_ENTRIES],
         iso_count: 0,
+        gicr_ranges: [GicRedistributorRange::default(); MAX_GICR_RANGES],
+        gicr_range_count: 0,
     };
 
     let mut off = 44usize;
@@ -319,9 +370,12 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, AcpiError> {
                 }
                 info.cpus[info.cpu_count] = MadtCpu {
                     apic_id,
+                    mpidr: 0,
+                    gicr_base_addr: None,
                     acpi_uid,
                     usable,
                     is_x2apic: false,
+                    is_gicc: false,
                 };
                 info.cpu_count += 1;
             }
@@ -372,11 +426,61 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, AcpiError> {
                 }
                 info.cpus[info.cpu_count] = MadtCpu {
                     apic_id: x2apic_id,
+                    mpidr: 0,
+                    gicr_base_addr: None,
                     acpi_uid,
                     usable,
                     is_x2apic: true,
+                    is_gicc: false,
                 };
                 info.cpu_count += 1;
+            }
+            // ARM64 GIC CPU Interface (GICC)
+            11 if rec.len() >= 76 => {
+                let acpi_uid = read_u32_le(rec, 8).ok_or(AcpiError::MalformedEntry)?;
+                let flags = read_u32_le(rec, 12).ok_or(AcpiError::MalformedEntry)?;
+                // ACPI 6.5 Table 5.37: bit 0 = Enabled, bit 3 = Online Capable.
+                let usable = (flags & 0b1001) != 0;
+                let gicr_raw = read_u64_le(rec, 60).ok_or(AcpiError::MalformedEntry)?;
+                let gicr_base_addr = if gicr_raw != 0 {
+                    Some(PhysAddr::try_new(gicr_raw).ok_or(AcpiError::MalformedEntry)?)
+                } else {
+                    None
+                };
+                let mpidr_raw = read_u64_le(rec, 68).ok_or(AcpiError::MalformedEntry)?;
+                let mpidr = mpidr_raw & 0x0000_00FF_00FF_FFFF;
+                if info.cpu_count >= MAX_CPUS {
+                    return Err(AcpiError::CapacityExceeded);
+                }
+                info.cpus[info.cpu_count] = MadtCpu {
+                    apic_id: pack_mpidr_u32(mpidr),
+                    mpidr,
+                    gicr_base_addr,
+                    acpi_uid,
+                    usable,
+                    is_x2apic: false,
+                    is_gicc: true,
+                };
+                info.cpu_count += 1;
+            }
+            // ARM64 GIC Distributor (GICD)
+            12 if rec.len() >= 24 => {
+                let base_raw = read_u64_le(rec, 8).ok_or(AcpiError::MalformedEntry)?;
+                info.gicd_addr =
+                    Some(PhysAddr::try_new(base_raw).ok_or(AcpiError::MalformedEntry)?);
+                info.gic_version = rec[20];
+            }
+            // ARM64 GIC Redistributor (GICR) discovery range
+            14 if rec.len() >= 16 => {
+                let base_raw = read_u64_le(rec, 4).ok_or(AcpiError::MalformedEntry)?;
+                let len = read_u32_le(rec, 12).ok_or(AcpiError::MalformedEntry)?;
+                if len > 0 && info.gicr_range_count < MAX_GICR_RANGES {
+                    info.gicr_ranges[info.gicr_range_count] = GicRedistributorRange {
+                        base_addr: PhysAddr::try_new(base_raw).ok_or(AcpiError::MalformedEntry)?,
+                        len,
+                    };
+                    info.gicr_range_count += 1;
+                }
             }
             _ => {}
         }
@@ -410,19 +514,35 @@ pub struct NumaMemoryRange {
     pub non_volatile: bool,
 }
 
+/// ARM64 GICC CPU-to-NUMA proximity domain mapping from SRAT Type 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GiccAffinity {
+    /// ACPI processor UID matching [`MadtCpu::acpi_uid`].
+    pub acpi_uid: u32,
+    /// NUMA proximity domain.
+    pub numa_node: u16,
+}
+
 /// Parsed ACPI SRAT (`"SRAT"`) table.
 #[derive(Debug, Clone)]
 pub struct SratInfo {
     cpu_affinities: [CpuAffinity; MAX_CPUS],
     cpu_count: usize,
+    gicc_affinities: [GiccAffinity; MAX_CPUS],
+    gicc_count: usize,
     mem_ranges: [NumaMemoryRange; MAX_SRAT_MEM_RANGES],
     mem_count: usize,
 }
 
 impl SratInfo {
-    /// CPU proximity domain mappings.
+    /// CPU proximity domain mappings (x86_64 APIC / x2APIC).
     pub fn cpu_affinities(&self) -> &[CpuAffinity] {
         &self.cpu_affinities[..self.cpu_count]
+    }
+
+    /// ARM64 GICC proximity domain mappings (by ACPI processor UID).
+    pub fn gicc_affinities(&self) -> &[GiccAffinity] {
+        &self.gicc_affinities[..self.gicc_count]
     }
 
     /// Physical memory proximity domain mappings.
@@ -435,6 +555,14 @@ impl SratInfo {
         self.cpu_affinities()
             .iter()
             .find(|a| a.apic_id == apic_id)
+            .map_or(0, |a| a.numa_node)
+    }
+
+    /// Looks up the NUMA node for an ARM64 GICC ACPI processor UID (defaulting to `0`).
+    pub fn numa_for_acpi_uid(&self, acpi_uid: u32) -> u16 {
+        self.gicc_affinities()
+            .iter()
+            .find(|a| a.acpi_uid == acpi_uid)
             .map_or(0, |a| a.numa_node)
     }
 }
@@ -452,6 +580,8 @@ pub fn parse_srat(bytes: &[u8]) -> Result<SratInfo, AcpiError> {
     let mut info = SratInfo {
         cpu_affinities: [CpuAffinity::default(); MAX_CPUS],
         cpu_count: 0,
+        gicc_affinities: [GiccAffinity::default(); MAX_CPUS],
+        gicc_count: 0,
         mem_ranges: [NumaMemoryRange::default(); MAX_SRAT_MEM_RANGES],
         mem_count: 0,
     };
@@ -518,6 +648,19 @@ pub fn parse_srat(bytes: &[u8]) -> Result<SratInfo, AcpiError> {
                         numa_node: domain as u16,
                     };
                     info.cpu_count += 1;
+                }
+            }
+            // ARM64 GICC Affinity (ACPI 6.5 Table 5.56)
+            3 if rec.len() >= 18 => {
+                let flags = read_u32_le(rec, 10).ok_or(AcpiError::MalformedEntry)?;
+                if (flags & 1) != 0 && info.gicc_count < MAX_CPUS {
+                    let domain = read_u32_le(rec, 2).ok_or(AcpiError::MalformedEntry)?;
+                    let acpi_uid = read_u32_le(rec, 6).ok_or(AcpiError::MalformedEntry)?;
+                    info.gicc_affinities[info.gicc_count] = GiccAffinity {
+                        acpi_uid,
+                        numa_node: domain as u16,
+                    };
+                    info.gicc_count += 1;
                 }
             }
             _ => {}
@@ -606,13 +749,80 @@ pub fn parse_mcfg(bytes: &[u8]) -> Result<McfgInfo, AcpiError> {
     Ok(info)
 }
 
+/// Parsed ACPI SPCR (`"SPCR"`) serial console descriptor (e.g., ARM64 PL011 UART).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpcrInfo {
+    /// SPCR interface type (`3` = ARM PL011, `13`/`14` = ARM SBSA Generic UART,
+    /// `0`/`1` = 16550).
+    pub interface_type: u8,
+    /// Generic Address Structure address space ID (`0` = System Memory MMIO,
+    /// `1` = System I/O).
+    pub address_space_id: u8,
+    /// Physical MMIO base address when `address_space_id == 0` and non-zero.
+    pub mmio_base: Option<PhysAddr>,
+}
+
+/// Parses an ACPI SPCR (`"SPCR"`) table slice.
+pub fn parse_spcr(bytes: &[u8]) -> Result<SpcrInfo, AcpiError> {
+    let (hdr, table) = parse_sdt_header(bytes)?;
+    if &hdr.signature != b"SPCR" {
+        return Err(AcpiError::BadSignature);
+    }
+    if table.len() < 52 {
+        return Err(AcpiError::InvalidLength);
+    }
+    let interface_type = table[36];
+    let address_space_id = table[40];
+    let raw_addr = read_u64_le(table, 44).ok_or(AcpiError::Truncated)?;
+    let mmio_base = if address_space_id == 0 && raw_addr != 0 {
+        Some(PhysAddr::try_new(raw_addr).ok_or(AcpiError::MalformedEntry)?)
+    } else {
+        None
+    };
+    Ok(SpcrInfo {
+        interface_type,
+        address_space_id,
+        mmio_base,
+    })
+}
+
+/// ARM64 boot architecture flags extracted from ACPI FADT (`"FACP"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FadtArmInfo {
+    /// `true` if firmware implements PSCI 0.2+ (`ARM_BOOT_ARCH` bit 0).
+    pub psci_compliant: bool,
+    /// `true` if PSCI uses `HVC #0` instead of `SMC #0` (`ARM_BOOT_ARCH` bit 1).
+    pub psci_use_hvc: bool,
+}
+
+/// Parses ARM64 `ARM_BOOT_ARCH` PSCI conduit flags from an ACPI FADT (`"FACP"`).
+pub fn parse_fadt_arm(bytes: &[u8]) -> Result<FadtArmInfo, AcpiError> {
+    let (hdr, table) = parse_sdt_header(bytes)?;
+    if &hdr.signature != b"FACP" {
+        return Err(AcpiError::BadSignature);
+    }
+    if table.len() < 131 {
+        return Err(AcpiError::InvalidLength);
+    }
+    let arm_boot_arch = read_u16_le(table, 129).ok_or(AcpiError::Truncated)?;
+    Ok(FadtArmInfo {
+        psci_compliant: (arm_boot_arch & (1 << 0)) != 0,
+        psci_use_hvc: (arm_boot_arch & (1 << 1)) != 0,
+    })
+}
+
 /// Normalized descriptor for a single logical CPU core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoreInfo {
     /// Contiguous logical index `0..num_cores` (`0` is always the BSP).
     pub logical_id: u32,
-    /// Hardware Local APIC or x2APIC ID.
+    /// Hardware Local APIC / x2APIC ID (x86_64) or packed 32-bit MPIDR affinity
+    /// (`pack_mpidr_u32(mpidr)` on aarch64).
     pub apic_id: u32,
+    /// Full 64-bit ARM64 `MPIDR` affinity value (`0` on x86_64).
+    pub mpidr: u64,
+    /// Optional per-CPU ARM64 GICR physical base address from MADT GICC.
+    pub gicr_base_addr: Option<PhysAddr>,
     /// NUMA proximity domain (`0` when SRAT is absent).
     pub numa_node: u16,
     /// `true` for the Bootstrap Processor.
@@ -625,6 +835,10 @@ pub struct CpuTopology {
     cores: [CoreInfo; MAX_CPUS],
     count: usize,
     local_apic_addr: PhysAddr,
+    gicd_addr: Option<PhysAddr>,
+    gic_version: u8,
+    gicr_ranges: [GicRedistributorRange; MAX_GICR_RANGES],
+    gicr_range_count: usize,
 }
 
 impl CpuTopology {
@@ -638,21 +852,29 @@ impl CpuTopology {
             if !cpu.usable {
                 continue;
             }
-            // Deduplicate APIC IDs (some firmware lists both LAPIC and x2APIC).
+            // Deduplicate APIC / MPIDR IDs (some firmware lists both LAPIC and x2APIC).
             if cores[..count].iter().any(|c| c.apic_id == cpu.apic_id) {
                 continue;
             }
-            let numa_node = srat.map_or(0, |s| s.numa_for_apic(cpu.apic_id));
+            let numa_node = srat.map_or(0, |s| {
+                if cpu.is_gicc {
+                    s.numa_for_acpi_uid(cpu.acpi_uid)
+                } else {
+                    s.numa_for_apic(cpu.apic_id)
+                }
+            });
             cores[count] = CoreInfo {
                 logical_id: 0,
                 apic_id: cpu.apic_id,
+                mpidr: cpu.mpidr,
+                gicr_base_addr: cpu.gicr_base_addr,
                 numa_node,
                 is_bsp: cpu.apic_id == bsp_apic_id,
             };
             count += 1;
         }
 
-        // Order BSP first, then ascending NUMA node, then ascending APIC ID.
+        // Order BSP first, then ascending NUMA node, then ascending APIC / MPIDR ID.
         cores[..count].sort_unstable_by(|a, b| {
             b.is_bsp
                 .cmp(&a.is_bsp)
@@ -667,6 +889,10 @@ impl CpuTopology {
             cores,
             count,
             local_apic_addr: madt.local_apic_addr,
+            gicd_addr: madt.gicd_addr,
+            gic_version: madt.gic_version,
+            gicr_ranges: madt.gicr_ranges,
+            gicr_range_count: madt.gicr_range_count,
         }
     }
 
@@ -682,10 +908,28 @@ impl CpuTopology {
         self.count
     }
 
-    /// Physical MMIO base address of the Local APIC.
+    /// Physical MMIO base address of the Local APIC (x86_64).
     #[inline]
     pub const fn local_apic_addr(&self) -> PhysAddr {
         self.local_apic_addr
+    }
+
+    /// Optional physical MMIO base address of the ARM64 GIC Distributor (GICD).
+    #[inline]
+    pub const fn gicd_addr(&self) -> Option<PhysAddr> {
+        self.gicd_addr
+    }
+
+    /// ARM64 GIC version from MADT GICD (`3` = GICv3, `4` = GICv4).
+    #[inline]
+    pub const fn gic_version(&self) -> u8 {
+        self.gic_version
+    }
+
+    /// All ARM64 GIC Redistributor discovery ranges from MADT Type 14.
+    #[inline]
+    pub fn gicr_ranges(&self) -> &[GicRedistributorRange] {
+        &self.gicr_ranges[..self.gicr_range_count]
     }
 }
 
@@ -837,5 +1081,122 @@ mod tests {
         body.extend_from_slice(&[0, 0, 0, 0]);
         let raw = finalize_sdt(b"APIC", &body);
         assert_eq!(parse_madt(&raw).unwrap_err(), AcpiError::MalformedEntry);
+    }
+
+    #[test]
+    fn pack_and_unpack_mpidr_round_trip() {
+        let mpidr = (0xABu64 << 32) | (0x12u64 << 16) | (0x34u64 << 8) | 0x05;
+        let packed = pack_mpidr_u32(mpidr);
+        assert_eq!(packed, 0xAB12_3405);
+        assert_eq!(unpack_mpidr_u32(packed), mpidr);
+    }
+
+    #[test]
+    fn parse_arm64_madt_srat_spcr_and_fadt() {
+        // MADT body with GICD (Type 12), GICR range (Type 14), and 3 GICC CPUs (Type 11, one disabled).
+        let mut madt_body = Vec::new();
+        madt_body.extend_from_slice(&0u32.to_le_bytes());
+        madt_body.extend_from_slice(&0u32.to_le_bytes());
+
+        // GICD at 0x0800_0000 (GICv3)
+        let mut gicd = [0u8; 24];
+        gicd[0] = 12;
+        gicd[1] = 24;
+        gicd[8..16].copy_from_slice(&0x0800_0000u64.to_le_bytes());
+        gicd[20] = 3;
+        madt_body.extend_from_slice(&gicd);
+
+        // GICR range at 0x080A_0000, len 0xF6_0000
+        let mut gicr = [0u8; 16];
+        gicr[0] = 14;
+        gicr[1] = 16;
+        gicr[4..12].copy_from_slice(&0x080A_0000u64.to_le_bytes());
+        gicr[12..16].copy_from_slice(&0x00F6_0000u32.to_le_bytes());
+        madt_body.extend_from_slice(&gicr);
+
+        // GICC CPU 0 (BSP, MPIDR 0x0, Enabled)
+        let mut c0 = [0u8; 80];
+        c0[0] = 11;
+        c0[1] = 80;
+        c0[8..12].copy_from_slice(&0u32.to_le_bytes());
+        c0[12..16].copy_from_slice(&1u32.to_le_bytes());
+        c0[68..76].copy_from_slice(&0x0000_0000u64.to_le_bytes());
+        madt_body.extend_from_slice(&c0);
+
+        // GICC CPU 1 (AP, MPIDR 0x101, Online-Capable bit 3)
+        let mut c1 = [0u8; 80];
+        c1[0] = 11;
+        c1[1] = 80;
+        c1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        c1[12..16].copy_from_slice(&(1u32 << 3).to_le_bytes());
+        c1[60..68].copy_from_slice(&0x080C_0000u64.to_le_bytes());
+        c1[68..76].copy_from_slice(&0x0000_0101u64.to_le_bytes());
+        madt_body.extend_from_slice(&c1);
+
+        // GICC CPU 2 (disabled)
+        let mut c2 = [0u8; 80];
+        c2[0] = 11;
+        c2[1] = 80;
+        c2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        c2[12..16].copy_from_slice(&0u32.to_le_bytes());
+        c2[68..76].copy_from_slice(&0x0000_0102u64.to_le_bytes());
+        madt_body.extend_from_slice(&c2);
+
+        let madt_raw = finalize_sdt(b"APIC", &madt_body);
+        let madt = parse_madt(&madt_raw).unwrap();
+        assert_eq!(madt.gicd_addr, Some(PhysAddr::new(0x0800_0000)));
+        assert_eq!(madt.gic_version, 3);
+        assert_eq!(madt.gicr_ranges().len(), 1);
+        assert_eq!(madt.gicr_ranges()[0].base_addr, PhysAddr::new(0x080A_0000));
+        assert_eq!(madt.gicr_ranges()[0].len, 0x00F6_0000);
+        assert_eq!(madt.cpus().len(), 3);
+
+        // SRAT Type 3 GICC affinity mapping ACPI UID 1 -> NUMA node 1
+        let mut srat_body = Vec::new();
+        srat_body.extend_from_slice(&[0u8; 12]);
+        let mut ga = [0u8; 18];
+        ga[0] = 3;
+        ga[1] = 18;
+        ga[2..6].copy_from_slice(&1u32.to_le_bytes());
+        ga[6..10].copy_from_slice(&1u32.to_le_bytes());
+        ga[10..14].copy_from_slice(&1u32.to_le_bytes());
+        srat_body.extend_from_slice(&ga);
+        let srat_raw = finalize_sdt(b"SRAT", &srat_body);
+        let srat = parse_srat(&srat_raw).unwrap();
+
+        let topo = CpuTopology::from_acpi(&madt, Some(&srat), 0);
+        assert_eq!(topo.num_cores(), 2);
+        assert_eq!(topo.gicd_addr(), Some(PhysAddr::new(0x0800_0000)));
+        assert_eq!(topo.gic_version(), 3);
+        assert_eq!(topo.gicr_ranges().len(), 1);
+        assert_eq!(topo.cores()[0].mpidr, 0);
+        assert!(topo.cores()[0].is_bsp);
+        assert_eq!(topo.cores()[0].numa_node, 0);
+        assert_eq!(topo.cores()[1].mpidr, 0x101);
+        assert_eq!(topo.cores()[1].apic_id, 0x101);
+        assert_eq!(
+            topo.cores()[1].gicr_base_addr,
+            Some(PhysAddr::new(0x080C_0000))
+        );
+        assert_eq!(topo.cores()[1].numa_node, 1);
+
+        // SPCR table pointing to PL011 at 0x0900_0000
+        let mut spcr_body = [0u8; 44];
+        spcr_body[0] = 3; // PL011
+        spcr_body[4] = 0; // System Memory MMIO
+        spcr_body[8..16].copy_from_slice(&0x0900_0000u64.to_le_bytes());
+        let spcr_raw = finalize_sdt(b"SPCR", &spcr_body);
+        let spcr = parse_spcr(&spcr_raw).unwrap();
+        assert_eq!(spcr.interface_type, 3);
+        assert_eq!(spcr.mmio_base, Some(PhysAddr::new(0x0900_0000)));
+
+        // FADT with ARM_BOOT_ARCH = PSCI_COMPLIANT | PSCI_USE_HVC (0b11)
+        let mut fadt_body = [0u8; 100];
+        // Offset 129 in full table = offset 129 - 36 = 93 in body
+        fadt_body[93..95].copy_from_slice(&0b11u16.to_le_bytes());
+        let fadt_raw = finalize_sdt(b"FACP", &fadt_body);
+        let fadt_arm = parse_fadt_arm(&fadt_raw).unwrap();
+        assert!(fadt_arm.psci_compliant);
+        assert!(fadt_arm.psci_use_hvc);
     }
 }
