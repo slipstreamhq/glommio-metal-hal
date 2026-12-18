@@ -28,6 +28,7 @@ pub mod frame_alloc;
 pub mod ipi;
 pub mod memory_map;
 pub mod paging;
+pub mod pe;
 pub mod per_cpu;
 pub mod slab;
 pub mod tsc;
@@ -38,9 +39,38 @@ use core::ptr::{self, NonNull};
 use crate::{
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     frame_alloc::PhysFrameAllocator,
+    memory_map::MemoryMap,
     paging::{PageTable, PageTableAccess},
     slab::PageProvider,
 };
+
+/// Bootstraps a dynamic, heap-free [`PhysFrameAllocator`] capable of tracking
+/// **all** usable physical RAM in `memory_map` (from megabytes up to multi-TB
+/// `.metal` hosts) by carving the bitmap directly out of usable physical memory
+/// and immediately marking its own backing pages allocated.
+///
+/// # Safety
+///
+/// Every usable physical frame in `memory_map` must be mapped writable through
+/// `direct_map`, and this function must only be called once during early
+/// single-threaded BSP startup before handing frames to any other subsystem.
+pub unsafe fn bootstrap_frame_allocator(
+    memory_map: &MemoryMap,
+    direct_map: DirectMapOffset,
+) -> Option<PhysFrameAllocator<&'static mut [u64]>> {
+    let (bitmap_phys, bitmap_pages, words) =
+        PhysFrameAllocator::<&mut [u64]>::find_bootstrap_bitmap_region(memory_map)?;
+    let virt = direct_map.phys_to_virt(bitmap_phys)?;
+    let ptr = ptr::with_exposed_provenance_mut::<u64>(virt.as_u64() as usize);
+    // SAFETY: `find_bootstrap_bitmap_region` selected a 4 KiB-aligned usable
+    // physical range of `bitmap_pages * 4096 >= words * 8` bytes; caller
+    // guarantees exclusive single-threaded access via `direct_map`.
+    let slice: &'static mut [u64] = unsafe { core::slice::from_raw_parts_mut(ptr, words) };
+    let mut frames = PhysFrameAllocator::from_memory_map(memory_map, slice);
+    let marked = frames.mark_allocated(bitmap_phys, bitmap_pages);
+    debug_assert_eq!(marked, bitmap_pages);
+    Some(frames)
+}
 
 /// Direct-map-backed [`PageTableAccess`] and [`PageProvider`] connecting a
 /// [`PhysFrameAllocator`] to hardware memory via [`DirectMapOffset`].

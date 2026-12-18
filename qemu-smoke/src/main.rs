@@ -30,12 +30,15 @@ use glommio_metal_hal::{
     },
     addr::{DirectMapOffset, PAGE_SIZE_2M, PAGE_SIZE_4K, PageSize, PhysAddr, VirtAddr},
     arch::x86_64::{
-        COM1_PORT, LocalApic, Serial16550, calibrate_tsc_from_cpuid, cpuid_initial_apic_id,
-        disable_interrupts, has_1gib_pages, has_invariant_tsc, has_tsc_deadline, qemu_debug_exit,
-        rdtsc, read_cr3, read_gs_base, read_per_cpu_self_ptr, write_gs_base,
+        COM1_PORT, LocalApic, Serial16550, activate_hardened_page_tables, calibrate_tsc_from_cpuid,
+        cpuid_initial_apic_id, disable_interrupts, has_1gib_pages, has_invariant_tsc, has_nx,
+        has_tsc_deadline, qemu_debug_exit, rdtsc, read_cr0, read_cr3, read_gs_base,
+        read_per_cpu_self_ptr, write_gs_base,
     },
-    frame_alloc::{FrameError, PhysFrameAllocator},
-    paging::{PageFlags, PageTableMapper},
+    bootstrap_frame_allocator,
+    frame_alloc::FrameError,
+    paging::{PageFlags, PageTableMapper, PeImageMap, build_hardened_identity_tables},
+    pe::{MAX_PE_SECTIONS, PeSection, parse_pe_sections},
     per_cpu::PerCpuBlock,
     slab::{DmaPool, PageProvider, RemoteFreeQueue, ShardHeap, slab_owner_core},
     tsc::TscCalibration,
@@ -56,9 +59,171 @@ const EXIT_SUCCESS_CODE: u32 = 0x10;
 const EXIT_FAILURE_CODE: u32 = 0x11;
 
 static mut UEFI_MMAP_BUF: [u8; 32 * 1024] = [0u8; 32 * 1024];
-static mut FRAME_BITMAP: [u64; 2048] = [0u64; 2048]; // up to 512 MiB of usable 4 KiB frames
 static BSP_PER_CPU: PerCpuBlock = PerCpuBlock::new(0, 0, 0);
 static BSP_REMOTE_FREES: RemoteFreeQueue = RemoteFreeQueue::new(0);
+
+/// Read-only `.rdata` canary used to prove hardware `CR0.WP` write protection.
+#[used]
+static RODATA_CANARY: u64 = 0xCAFE_BABE_1234_5678;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_lo: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_hi: u32,
+    zero: u32,
+}
+
+impl IdtEntry {
+    const EMPTY: Self = Self {
+        offset_lo: 0,
+        selector: 0,
+        ist: 0,
+        type_attr: 0,
+        offset_mid: 0,
+        offset_hi: 0,
+        zero: 0,
+    };
+
+    fn interrupt_gate(handler: u64, selector: u16) -> Self {
+        Self {
+            offset_lo: handler as u16,
+            selector,
+            ist: 0,
+            type_attr: 0x8E,
+            offset_mid: (handler >> 16) as u16,
+            offset_hi: (handler >> 32) as u32,
+            zero: 0,
+        }
+    }
+}
+
+#[repr(C, packed)]
+struct Idtr {
+    limit: u16,
+    base: u64,
+}
+
+static mut PROBE_IDT: [IdtEntry; 32] = [IdtEntry::EMPTY; 32];
+static mut LAST_PF_ADDR: u64 = 0;
+static mut LAST_PF_ERR: u64 = 0;
+static mut PF_COUNT: u64 = 0;
+static mut PF_RECOVER_RIP: u64 = 0;
+
+#[unsafe(naked)]
+unsafe extern "C" fn pf_probe_stub() -> ! {
+    core::arch::naked_asm!(
+        "push rax",
+        "push rdx",
+        "mov rax, [rsp + 16]",
+        "mov [rip + {err}], rax",
+        "mov rax, cr2",
+        "mov [rip + {addr}], rax",
+        "inc qword ptr [rip + {cnt}]",
+        "mov rax, [rip + {recover}]",
+        "mov [rsp + 24], rax",
+        "pop rdx",
+        "pop rax",
+        "add rsp, 8",
+        "iretq",
+        err = sym LAST_PF_ERR,
+        addr = sym LAST_PF_ADDR,
+        cnt = sym PF_COUNT,
+        recover = sym PF_RECOVER_RIP,
+    );
+}
+
+unsafe fn install_pf_probe_idt() {
+    let cs: u16;
+    // SAFETY: Reading active 64-bit code segment selector and installing vector 14 (#PF).
+    unsafe {
+        core::arch::asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        let idt_ptr = ptr::addr_of_mut!(PROBE_IDT);
+        (*idt_ptr)[14] = IdtEntry::interrupt_gate(pf_probe_stub as *const () as u64, cs);
+        let idtr = Idtr {
+            limit: (core::mem::size_of::<[IdtEntry; 32]>() - 1) as u16,
+            base: idt_ptr as u64,
+        };
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+    }
+}
+
+unsafe fn probe_read_pf(addr: u64) -> (u64, u64, u64) {
+    // SAFETY: Single-threaded BSP `#PF` probe with `pf_probe_stub` installed.
+    unsafe {
+        let before = ptr::read_volatile(ptr::addr_of!(PF_COUNT));
+        core::arch::asm!(
+            "lea rax, [rip + 2f]",
+            "mov [rip + {recover}], rax",
+            "mov rax, [{target}]",
+            "2:",
+            recover = sym PF_RECOVER_RIP,
+            target = in(reg) addr,
+            out("rax") _,
+            options(nostack),
+        );
+        let after = ptr::read_volatile(ptr::addr_of!(PF_COUNT));
+        (
+            after - before,
+            ptr::read_volatile(ptr::addr_of!(LAST_PF_ADDR)),
+            ptr::read_volatile(ptr::addr_of!(LAST_PF_ERR)),
+        )
+    }
+}
+
+unsafe fn probe_write_pf(addr: u64, val: u64) -> (u64, u64, u64) {
+    // SAFETY: Single-threaded BSP `#PF` probe with `pf_probe_stub` installed.
+    unsafe {
+        let before = ptr::read_volatile(ptr::addr_of!(PF_COUNT));
+        core::arch::asm!(
+            "lea rax, [rip + 2f]",
+            "mov [rip + {recover}], rax",
+            "mov [{target}], {val}",
+            "2:",
+            recover = sym PF_RECOVER_RIP,
+            target = in(reg) addr,
+            val = in(reg) val,
+            out("rax") _,
+            options(nostack),
+        );
+        let after = ptr::read_volatile(ptr::addr_of!(PF_COUNT));
+        (
+            after - before,
+            ptr::read_volatile(ptr::addr_of!(LAST_PF_ADDR)),
+            ptr::read_volatile(ptr::addr_of!(LAST_PF_ERR)),
+        )
+    }
+}
+
+unsafe fn probe_exec_pf(addr: u64) -> (u64, u64, u64) {
+    // SAFETY: Single-threaded BSP `#PF` probe with `pf_probe_stub` installed.
+    unsafe {
+        let before = ptr::read_volatile(ptr::addr_of!(PF_COUNT));
+        core::arch::asm!(
+            "lea rax, [rip + 2f]",
+            "mov [rip + {recover}], rax",
+            "mov r12, rsp",
+            "call {target}",
+            "2:",
+            "mov rsp, r12",
+            recover = sym PF_RECOVER_RIP,
+            target = in(reg) addr,
+            out("rax") _,
+            out("r12") _,
+            clobber_abi("sysv64"),
+        );
+        let after = ptr::read_volatile(ptr::addr_of!(PF_COUNT));
+        (
+            after - before,
+            ptr::read_volatile(ptr::addr_of!(LAST_PF_ADDR)),
+            ptr::read_volatile(ptr::addr_of!(LAST_PF_ERR)),
+        )
+    }
+}
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
@@ -118,11 +283,16 @@ pub unsafe extern "efiapi" fn efi_main(
     // SAFETY: `boot_services` is valid until `ExitBootServices` succeeds.
     let bs = unsafe { &*st.boot_services };
 
-    // 1. Discover ACPI RSDP before exiting Boot Services.
-    // SAFETY: Configuration table is valid during Boot Services.
+    // 1. Discover ACPI RSDP and loaded PE32+ image bounds before exiting Boot Services.
+    // SAFETY: Configuration table and HandleProtocol are valid during Boot Services.
     let rsdp_phys =
         unsafe { st.find_acpi_rsdp() }.expect("ACPI RSDP not found in UEFI config table");
-    let _ = writeln!(serial, "[hal-smoke] ACPI RSDP at {rsdp_phys:?}");
+    let (image_base, image_size) =
+        unsafe { bs.loaded_image(image_handle) }.expect("EFI_LOADED_IMAGE_PROTOCOL unavailable");
+    let _ = writeln!(
+        serial,
+        "[hal-smoke] ACPI RSDP at {rsdp_phys:?}, PE image at {image_base:?} ({image_size} bytes)"
+    );
 
     // 2. Fetch UEFI memory map and exit Boot Services (retrying once if map key changed).
     let (mmap_len, desc_size) = loop {
@@ -231,11 +401,16 @@ pub unsafe extern "efiapi" fn efi_main(
         "Local APIC MMIO ID must match CPUID"
     );
 
-    // 5. Exercise PhysFrameAllocator (4 KiB + 2 MiB hugepage + double-free check).
-    // SAFETY: Single-threaded BSP startup owns `FRAME_BITMAP` exclusively.
-    let bitmap = unsafe { &mut *ptr::addr_of_mut!(FRAME_BITMAP) };
-    let mut frames = PhysFrameAllocator::from_memory_map(&memory_map, &mut bitmap[..]);
+    // 5. Bootstrap dynamic multi-GB PhysFrameAllocator (zero static RAM cap!).
+    let direct_map = DirectMapOffset::identity(1u64 << 46);
+    // SAFETY: UEFI identity-maps usable physical RAM writable.
+    let mut frames = unsafe { bootstrap_frame_allocator(&memory_map, direct_map) }
+        .expect("bootstrap dynamic frame allocator");
     let initial_free = frames.free_frames();
+    assert!(
+        initial_free > 200_000,
+        "expected dynamic bitmap to track > 800 MiB (got {initial_free} frames)"
+    );
     let f0 = frames.alloc_frame().expect("alloc 4 KiB frame");
     let huge = frames.alloc_huge_2mib().expect("alloc 2 MiB hugepage");
     assert!(huge.is_page_aligned(PageSize::Size2MiB));
@@ -247,13 +422,146 @@ pub unsafe extern "efiapi" fn efi_main(
     assert_eq!(frames.free_frames(), initial_free);
     let _ = writeln!(
         serial,
-        "[hal-smoke] PhysFrameAllocator OK ({initial_free} frames tracked, 2 MiB hugepage={huge:?})"
+        "[hal-smoke] Dynamic PhysFrameAllocator OK ({initial_free} frames = {} MiB tracked, 2 MiB hugepage={huge:?})",
+        (initial_free as u64 * PAGE_SIZE_4K) / (1024 * 1024)
     );
 
-    // 6. Exercise DirectMapFrameProvider: 1 MiB aligned shardheap-style segment +
-    //    4-level PageTableMapper + ShardHeap + DmaPool on real physical RAM.
-    let direct_map = DirectMapOffset::identity(4 * 1024 * 1024 * 1024);
-    // SAFETY: UEFI identity-maps all RAM below 4 GiB writable.
+    // 5b. Parse our live PE32+ sections, carve a hardware guard page and an NX
+    //     code-injection probe page, build real hardened W^X identity page tables,
+    //     enable CR0.WP + CR4.PGE + IA32_EFER.NXE, and switch CR3!
+    let mut pe_sections = [PeSection {
+        name: [0; 8],
+        virtual_address: 0,
+        virtual_size: 0,
+        characteristics: 0,
+    }; MAX_PE_SECTIONS];
+    // SAFETY: Loaded UEFI image is identity-mapped readable.
+    let image_slice = unsafe { read_phys_slice(image_base, image_size as usize) };
+    let pe_info = parse_pe_sections(image_slice, &mut pe_sections).expect("parse live PE32+");
+    for s in &pe_sections[..pe_info.section_count] {
+        assert!(s.is_wx_clean(), "section {} violated W^X", s.name_str());
+    }
+
+    let guard_phys = frames.alloc_frame().expect("alloc stack guard frame");
+    let guard_virt = VirtAddr::new(guard_phys.as_u64());
+    let nx_phys = frames.alloc_frame().expect("alloc NX probe frame");
+    let nx_virt = VirtAddr::new(nx_phys.as_u64());
+    // Write `ret` (0xC3) into the NX data page; if NX failed, `call nx_virt` would return cleanly!
+    // SAFETY: Freshly allocated exclusive 4 KiB frame.
+    unsafe {
+        ptr::write_volatile(
+            ptr::with_exposed_provenance_mut::<u8>(nx_virt.as_u64() as usize),
+            0xC3,
+        );
+    }
+
+    let mut extra_mmio = [(PhysAddr::ZERO, 0u64); 10];
+    let mut extra_n = 0usize;
+    extra_mmio[extra_n] = (topology.local_apic_addr(), PAGE_SIZE_4K);
+    extra_n += 1;
+    for ioapic in madt.io_apics() {
+        if extra_n < extra_mmio.len() {
+            extra_mmio[extra_n] = (ioapic.address, PAGE_SIZE_4K);
+            extra_n += 1;
+        }
+    }
+    if let Some(m) = &mcfg {
+        for r in m.regions() {
+            if extra_n < extra_mmio.len() {
+                let buses = u64::from(r.end_bus - r.start_bus) + 1;
+                extra_mmio[extra_n] = (r.base_addr, buses << 20);
+                extra_n += 1;
+            }
+        }
+    }
+
+    // SAFETY: UEFI identity-maps all RAM writable while building our new PML4.
+    let hardened = {
+        let mut prov = unsafe { DirectMapFrameProvider::new(&mut frames, direct_map) };
+        build_hardened_identity_tables(
+            &mut prov,
+            &memory_map,
+            &extra_mmio[..extra_n],
+            Some(PeImageMap {
+                image_base,
+                size_of_headers: pe_info.size_of_headers,
+                sections: &pe_sections[..pe_info.section_count],
+            }),
+            &[guard_virt],
+            has_1gib_pages(),
+        )
+        .expect("build hardened W^X page tables")
+    };
+    // SAFETY: Hardened PML4 identity-maps our `.text` RX, `.rdata` RO+NX, active stack/RAM RW+NX, and MMIO.
+    let nx_enabled = unsafe { activate_hardened_page_tables(hardened.pml4_phys) };
+    assert!(
+        nx_enabled && has_nx(),
+        "expected hardware IA32_EFER.NXE support"
+    );
+    assert_eq!(unsafe { read_cr3() }, hardened.pml4_phys);
+    assert_ne!(
+        unsafe { read_cr0() } & (1 << 16),
+        0,
+        "CR0.WP must be active"
+    );
+    let _ = writeln!(
+        serial,
+        "[hal-smoke] Hardened W^X CR3 active ({:?}): code={}p, rodata={}p, data={}p, guards={}",
+        hardened.pml4_phys,
+        hardened.wx_code_pages,
+        hardened.wx_rodata_pages,
+        hardened.wx_data_pages,
+        hardened.guard_pages_unmapped
+    );
+
+    // 5c. Prove real x86_64 MMU enforcement via live #PF probes!
+    // SAFETY: Installing vector 14 (#PF) probe handler at CPL 0 with interrupts disabled.
+    unsafe { install_pf_probe_idt() };
+
+    // Probe 1: NULL pointer page (0x0) must fault with P=0.
+    let (d1, cr2_1, err_1) = unsafe { probe_read_pf(0) };
+    assert_eq!(d1, 1, "expected #PF on null page read");
+    assert_eq!(cr2_1, 0);
+    assert_eq!(err_1 & 0x1, 0, "null page must be Not-Present (P=0)");
+
+    // Probe 2: Unmapped 4 KiB guard page must fault with P=0, W=1.
+    let (d2, cr2_2, err_2) = unsafe { probe_write_pf(guard_virt.as_u64(), 0xDEAD) };
+    assert_eq!(d2, 1, "expected #PF on guard page write");
+    assert_eq!(cr2_2, guard_virt.as_u64());
+    assert_eq!(
+        err_2 & 0x3,
+        0x2,
+        "guard page write must be Not-Present+Write"
+    );
+
+    // Probe 3: Write to `.rdata` canary must fault with P=1, W=1 (CR0.WP in Ring 0!).
+    let ro_addr = ptr::addr_of!(RODATA_CANARY) as u64;
+    let (d3, cr2_3, err_3) = unsafe { probe_write_pf(ro_addr, 0xBAD0_BAD0) };
+    assert_eq!(d3, 1, "expected #PF on .rdata write (CR0.WP)");
+    assert_eq!(cr2_3, ro_addr);
+    assert_eq!(err_3 & 0x3, 0x3, ".rdata write must be Present+Write");
+    assert_eq!(
+        unsafe { ptr::read_volatile(ptr::addr_of!(RODATA_CANARY)) },
+        0xCAFE_BABE_1234_5678
+    );
+
+    // Probe 4: Instruction fetch on NX data page must fault with P=1, I/D=1 (IA32_EFER.NXE!).
+    let (d4, cr2_4, err_4) = unsafe { probe_exec_pf(nx_virt.as_u64()) };
+    assert_eq!(d4, 1, "expected #PF on NX data execute (EFER.NXE)");
+    assert_eq!(cr2_4, nx_virt.as_u64());
+    assert_eq!(
+        err_4 & 0x11,
+        0x11,
+        "NX exec must be Present+InstructionFetch (I/D)"
+    );
+    let _ = writeln!(
+        serial,
+        "[hal-smoke] Live #PF MMU proofs PASSED (null={err_1:#x}, guard={err_2:#x}, ro_wp={err_3:#x}, nx_exec={err_4:#x})"
+    );
+
+    // 6. Exercise DirectMapFrameProvider on our NEW hardened W^X CR3: 1 MiB aligned
+    //    shardheap-style segment + 4-level PageTableMapper + ShardHeap + DmaPool.
+    // SAFETY: Hardened page tables identity-map all usable RAM writable+NX.
     let mut provider = unsafe { DirectMapFrameProvider::new(&mut frames, direct_map) };
 
     // 1 MiB aligned zeroed segment (matches `shardheap::os::map_aligned(1 MiB, 1 MiB)`).

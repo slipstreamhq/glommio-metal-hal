@@ -73,6 +73,36 @@ impl<B: AsRef<[u64]> + AsMut<[u64]>> PhysFrameAllocator<B> {
         total.div_ceil(64)
     }
 
+    /// Finds a contiguous 4 KiB-aligned usable physical range (at `>= 1 MiB`
+    /// when available, otherwise `>= 4 KiB`) large enough to hold the dynamic
+    /// frame bitmap for **all** usable RAM in `memory_map`.
+    ///
+    /// Returns `(bitmap_phys, bitmap_pages, bitmap_words)`. Callers map
+    /// `bitmap_phys` as `&'static mut [u64]` of length `bitmap_words`, construct
+    /// [`Self::from_memory_map`], and immediately call
+    /// `mark_allocated(bitmap_phys, bitmap_pages)` so the bitmap never hands out
+    /// its own backing frames.
+    pub fn find_bootstrap_bitmap_region(
+        memory_map: &MemoryMap,
+    ) -> Option<(PhysAddr, usize, usize)> {
+        let words = Self::required_bitmap_words(memory_map).max(1);
+        let bytes = words.checked_mul(core::mem::size_of::<u64>())?;
+        let pages = bytes.div_ceil(PAGE_SIZE_4K as usize);
+        let needed_bytes = (pages as u64).checked_mul(PAGE_SIZE_4K)?;
+
+        for min_base in [0x0010_0000u64, PAGE_SIZE_4K] {
+            for r in memory_map.usable_regions() {
+                let start = r.start.as_u64().max(min_base);
+                let aligned = (start.saturating_add(PAGE_SIZE_4K - 1)) & !(PAGE_SIZE_4K - 1);
+                let end = r.end_u64() & !(PAGE_SIZE_4K - 1);
+                if end > aligned && (end - aligned) >= needed_bytes {
+                    return Some((PhysAddr::try_new(aligned)?, pages, words));
+                }
+            }
+        }
+        None
+    }
+
     /// Initializes a [`PhysFrameAllocator`] from a normalized [`MemoryMap`]
     /// using caller-provided `bitmap` storage.
     ///

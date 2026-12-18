@@ -3,7 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::addr::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PageSize, PhysAddr, VirtAddr};
+use crate::{
+    addr::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PageSize, PhysAddr, VirtAddr},
+    memory_map::{MemoryMap, MemoryRegionKind},
+    pe::PeSection,
+};
 
 /// Bitmask of x86_64 4-level page-table entry flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -72,6 +76,13 @@ impl PageFlags {
     #[inline]
     pub const fn kernel_code() -> Self {
         Self::PRESENT.union(Self::GLOBAL)
+    }
+
+    /// Read-only non-executable kernel rodata/header preset
+    /// (`PRESENT | GLOBAL | NO_EXECUTE`).
+    #[inline]
+    pub const fn kernel_rodata() -> Self {
+        Self::PRESENT.union(Self::GLOBAL).union(Self::NO_EXECUTE)
     }
 
     /// Read-write non-executable kernel data / heap / direct-map preset
@@ -426,6 +437,185 @@ impl<'a, A: PageTableAccess> PageTableMapper<'a, A> {
         Ok((phys, PageSize::Size4KiB))
     }
 
+    /// Splits any 1 GiB or 2 MiB hugepage covering `virt` down to 4 KiB leaf
+    /// entries, preserving exact physical addresses and permission flags.
+    ///
+    /// Returns the physical address of the level-1 (`PT`) page table containing
+    /// `virt`'s 4 KiB entry.
+    pub fn ensure_4k_leaf(&mut self, virt: VirtAddr) -> Result<PhysAddr, MapError> {
+        let p4_entry = self.access.table(self.root_p4).entries()[virt.p4_index()];
+        if !p4_entry.is_present() {
+            return Err(MapError::NotMapped);
+        }
+        let p3_phys = p4_entry.addr();
+        let mut p3_entry = self.access.table(p3_phys).entries()[virt.p3_index()];
+        if !p3_entry.is_present() {
+            return Err(MapError::NotMapped);
+        }
+
+        // Split 1 GiB hugepage into 512 x 2 MiB hugepages.
+        if p3_entry.is_huge() {
+            let base_phys = p3_entry.addr().as_u64();
+            let leaf_flags = p3_entry.flags();
+            let new_p2_phys = self
+                .access
+                .alloc_zeroed_table()
+                .ok_or(MapError::OutOfFrames)?;
+            {
+                let p2 = self.access.table_mut(new_p2_phys);
+                for (i, slot) in p2.entries_mut().iter_mut().enumerate() {
+                    let phys = PhysAddr::new(base_phys + (i as u64) * PAGE_SIZE_2M);
+                    *slot = PageTableEntry::new(phys, leaf_flags.union(PageFlags::HUGE_PAGE));
+                }
+            }
+            let parent_flags = PageFlags::PRESENT.union(PageFlags::WRITABLE).union(
+                if leaf_flags.contains(PageFlags::USER) {
+                    PageFlags::USER
+                } else {
+                    PageFlags::empty()
+                },
+            );
+            p3_entry = PageTableEntry::new(new_p2_phys, parent_flags);
+            self.access.table_mut(p3_phys).entries_mut()[virt.p3_index()] = p3_entry;
+        }
+
+        let p2_phys = p3_entry.addr();
+        let mut p2_entry = self.access.table(p2_phys).entries()[virt.p2_index()];
+        if !p2_entry.is_present() {
+            return Err(MapError::NotMapped);
+        }
+
+        // Split 2 MiB hugepage into 512 x 4 KiB base pages.
+        if p2_entry.is_huge() {
+            let base_phys = p2_entry.addr().as_u64();
+            let leaf_flags = p2_entry.flags().difference(PageFlags::HUGE_PAGE);
+            let new_p1_phys = self
+                .access
+                .alloc_zeroed_table()
+                .ok_or(MapError::OutOfFrames)?;
+            {
+                let p1 = self.access.table_mut(new_p1_phys);
+                for (i, slot) in p1.entries_mut().iter_mut().enumerate() {
+                    let phys = PhysAddr::new(base_phys + (i as u64) * PAGE_SIZE_4K);
+                    *slot = PageTableEntry::new(phys, leaf_flags);
+                }
+            }
+            let parent_flags = PageFlags::PRESENT.union(PageFlags::WRITABLE).union(
+                if leaf_flags.contains(PageFlags::USER) {
+                    PageFlags::USER
+                } else {
+                    PageFlags::empty()
+                },
+            );
+            p2_entry = PageTableEntry::new(new_p1_phys, parent_flags);
+            self.access.table_mut(p2_phys).entries_mut()[virt.p2_index()] = p2_entry;
+        }
+
+        let p1_phys = p2_entry.addr();
+        if !self.access.table(p1_phys).entries()[virt.p1_index()].is_present() {
+            return Err(MapError::NotMapped);
+        }
+        Ok(p1_phys)
+    }
+
+    /// Updates the permission flags of the 4 KiB page at `virt`, splitting any
+    /// enclosing 1 GiB or 2 MiB hugepage first. Returns the mapped physical frame.
+    ///
+    /// Callers on live hardware must execute `invlpg(virt)` (or reload `CR3`)
+    /// after changing permissions.
+    pub fn update_flags_4k(
+        &mut self,
+        virt: VirtAddr,
+        new_flags: PageFlags,
+    ) -> Result<PhysAddr, MapError> {
+        let p1_phys = self.ensure_4k_leaf(virt)?;
+        let slot = &mut self.access.table_mut(p1_phys).entries_mut()[virt.p1_index()];
+        let phys = slot.addr();
+        *slot = PageTableEntry::new(
+            phys,
+            new_flags
+                .difference(PageFlags::HUGE_PAGE)
+                .union(PageFlags::PRESENT),
+        );
+        Ok(phys)
+    }
+
+    /// Unmaps the exact 4 KiB page at `virt`, splitting any enclosing hugepage
+    /// first. Ideal for carving 4 KiB stack guard pages or null-pointer guard
+    /// pages out of hugepage-mapped RAM.
+    ///
+    /// Callers on live hardware must execute `invlpg(virt)` (or reload `CR3`)
+    /// after unmapping.
+    pub fn unmap_4k_splitting(&mut self, virt: VirtAddr) -> Result<PhysAddr, MapError> {
+        let p1_phys = self.ensure_4k_leaf(virt)?;
+        let slot = &mut self.access.table_mut(p1_phys).entries_mut()[virt.p1_index()];
+        let phys = slot.addr();
+        slot.clear();
+        Ok(phys)
+    }
+
+    /// Applies `new_flags` to every 4 KiB page covering `[start, start + len)`,
+    /// splitting enclosing hugepages as needed. Returns the number of 4 KiB
+    /// pages updated.
+    pub fn protect_range_4k(
+        &mut self,
+        start: VirtAddr,
+        len: u64,
+        new_flags: PageFlags,
+    ) -> Result<usize, MapError> {
+        if !start.is_aligned(PAGE_SIZE_4K) || (len & (PAGE_SIZE_4K - 1)) != 0 {
+            return Err(MapError::Unaligned);
+        }
+        let pages = (len / PAGE_SIZE_4K) as usize;
+        let mut cur = start;
+        for i in 0..pages {
+            self.update_flags_4k(cur, new_flags)?;
+            if i + 1 < pages {
+                cur = cur
+                    .checked_add(PAGE_SIZE_4K)
+                    .ok_or(MapError::AddressOverflow)?;
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Maps `[phys_start, phys_start + len)` identity-mapped (`virt == phys`)
+    /// with `flags`, skipping or updating any pages that are already mapped.
+    pub fn map_identity_range_idempotent(
+        &mut self,
+        phys_start: PhysAddr,
+        len: u64,
+        flags: PageFlags,
+        allow_1g: bool,
+    ) -> Result<MappedRangeStats, MapError> {
+        if !phys_start.is_aligned(PAGE_SIZE_4K) || (len & (PAGE_SIZE_4K - 1)) != 0 {
+            return Err(MapError::Unaligned);
+        }
+        let virt_start = VirtAddr::try_new(phys_start.as_u64()).ok_or(MapError::AddressOverflow)?;
+        // Fast path: try optimal hugepage mapping when nothing in the range is mapped yet.
+        if self.translate(virt_start).is_none()
+            && let Ok(stats) = self.map_range_optimal(virt_start, phys_start, len, flags, allow_1g)
+        {
+            return Ok(stats);
+        }
+        // Fallback: map or update page-by-page at 4 KiB granularity cleanly.
+        let mut stats = MappedRangeStats::default();
+        let mut cur = phys_start.as_u64();
+        let end = cur.checked_add(len).ok_or(MapError::AddressOverflow)?;
+        while cur < end {
+            let v = VirtAddr::try_new(cur).ok_or(MapError::AddressOverflow)?;
+            let p = PhysAddr::try_new(cur).ok_or(MapError::AddressOverflow)?;
+            if self.translate(v).is_some() {
+                self.update_flags_4k(v, flags)?;
+            } else {
+                self.map_page(v, p, PageSize::Size4KiB, flags)?;
+            }
+            stats.pages_4k += 1;
+            cur += PAGE_SIZE_4K;
+        }
+        Ok(stats)
+    }
+
     /// Walks all 4 levels to translate `virt`, returning `(phys, page_size, flags)`
     /// if mapped.
     pub fn translate(&self, virt: VirtAddr) -> Option<(PhysAddr, PageSize, PageFlags)> {
@@ -498,6 +688,170 @@ impl<'a, A: PageTableAccess> PageTableMapper<'a, A> {
             PageTableEntry::new(next_phys, parent_flags);
         Ok(next_phys)
     }
+}
+
+/// Summary of a hardened 4-level identity page-table hierarchy built by
+/// [`build_hardened_identity_tables`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardenedTableReport {
+    /// Physical address of the newly built PML4 root (ready for `CR3`).
+    pub pml4_phys: PhysAddr,
+    /// Number of 4 KiB executable, non-writable (`.text` RX) pages mapped.
+    pub wx_code_pages: usize,
+    /// Number of 4 KiB read-only, non-executable (`.rdata` + PE headers) pages mapped.
+    pub wx_rodata_pages: usize,
+    /// Number of 4 KiB read-write, non-executable (`.data`/`.bss`) image pages mapped.
+    pub wx_data_pages: usize,
+    /// Number of 4 KiB unmapped guard pages carved (including null page `0x0` if previously mapped).
+    pub guard_pages_unmapped: usize,
+}
+
+/// Optional PE32+ image descriptor passed to [`build_hardened_identity_tables`]
+/// to enforce strict W^X permissions on the running UEFI binary.
+#[derive(Debug, Clone, Copy)]
+pub struct PeImageMap<'a> {
+    /// Identity-mapped base address returned by UEFI `LoadedImageProtocol`.
+    pub image_base: PhysAddr,
+    /// Header byte length (`PeImageInfo::size_of_headers`).
+    pub size_of_headers: u32,
+    /// Parsed PE32+ sections (`parse_pe_sections`).
+    pub sections: &'a [PeSection],
+}
+
+/// Builds a fresh 4-level x86_64 identity-mapped PML4 with strict hardware
+/// hardening:
+///
+/// 1. Physical page `0x0000..0x1000` is left **unmapped** (null-pointer guard).
+/// 2. All RAM, Bootloader, ACPI, and PersistentMemory regions from `memory_map`
+///    are mapped **RW + NX** ([`PageFlags::kernel_data`]) using 1 GiB/2 MiB/4 KiB
+///    pages.
+/// 3. All `Mmio` regions in `memory_map` and all caller-supplied
+///    `extra_mmio_ranges` (Local APIC, IO-APIC, PCIe ECAM, 64-bit PCI BARs) are
+///    mapped **RW + NX + PCD + PWT** ([`PageFlags::mmio_uncacheable`]).
+/// 4. If `pe_image` is provided, every 4 KiB page of the UEFI image is refined
+///    to strict **W^X**: headers & `.rdata` -> `RO + NX`, `.text` -> `RX`,
+///    `.data`/`.bss` -> `RW + NX`.
+/// 5. Every virtual address in `guard_pages` is unmapped at 4 KiB granularity
+///    (splitting hugepages if needed) to form hardware stack guard pages.
+pub fn build_hardened_identity_tables<A: PageTableAccess>(
+    access: &mut A,
+    memory_map: &MemoryMap,
+    extra_mmio_ranges: &[(PhysAddr, u64)],
+    pe_image: Option<PeImageMap<'_>>,
+    guard_pages: &[VirtAddr],
+    allow_1g: bool,
+) -> Result<HardenedTableReport, MapError> {
+    let pml4_phys = access.alloc_zeroed_table().ok_or(MapError::OutOfFrames)?;
+    let mut mapper = PageTableMapper::new(pml4_phys, access);
+
+    // 1. Map all firmware memory-map regions (skipping null page 0x0).
+    for r in memory_map.regions() {
+        let mut start = r.start.as_u64() & !(PAGE_SIZE_4K - 1);
+        let end = (r.end_u64().saturating_add(PAGE_SIZE_4K - 1)) & !(PAGE_SIZE_4K - 1);
+        if start == 0 {
+            start = PAGE_SIZE_4K;
+        }
+        if end <= start {
+            continue;
+        }
+        let flags = match r.kind {
+            MemoryRegionKind::Mmio | MemoryRegionKind::Framebuffer => PageFlags::mmio_uncacheable(),
+            MemoryRegionKind::Usable
+            | MemoryRegionKind::Bootloader
+            | MemoryRegionKind::KernelAndModules
+            | MemoryRegionKind::AcpiReclaimable
+            | MemoryRegionKind::AcpiNvs
+            | MemoryRegionKind::PersistentMemory
+            | MemoryRegionKind::Reserved => PageFlags::kernel_data(),
+        };
+        let phys = PhysAddr::try_new(start).ok_or(MapError::AddressOverflow)?;
+        mapper.map_identity_range_idempotent(phys, end - start, flags, allow_1g)?;
+    }
+
+    // 2. Map explicit hardware MMIO ranges (Local APIC, ECAM, 64-bit PCI BARs).
+    for &(base, len) in extra_mmio_ranges {
+        if len == 0 {
+            continue;
+        }
+        let start = base.as_u64() & !(PAGE_SIZE_4K - 1);
+        let end = base
+            .as_u64()
+            .saturating_add(len)
+            .saturating_add(PAGE_SIZE_4K - 1)
+            & !(PAGE_SIZE_4K - 1);
+        if end <= start {
+            continue;
+        }
+        let phys = PhysAddr::try_new(start).ok_or(MapError::AddressOverflow)?;
+        mapper.map_identity_range_idempotent(
+            phys,
+            end - start,
+            PageFlags::mmio_uncacheable(),
+            allow_1g,
+        )?;
+    }
+
+    // 3. Enforce PE/COFF W^X on the loaded UEFI image.
+    let mut wx_code_pages = 0usize;
+    let mut wx_rodata_pages = 0usize;
+    let mut wx_data_pages = 0usize;
+    if let Some(pe) = pe_image {
+        let base = pe.image_base.as_u64();
+        let hdr_len =
+            (u64::from(pe.size_of_headers).max(1) + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+        if VirtAddr::try_new(base).is_some() {
+            // Ensure headers are mapped even if not covered by a LoaderCode region.
+            mapper.map_identity_range_idempotent(
+                pe.image_base,
+                hdr_len,
+                PageFlags::kernel_rodata(),
+                false,
+            )?;
+            wx_rodata_pages += (hdr_len / PAGE_SIZE_4K) as usize;
+        }
+
+        for sec in pe.sections {
+            let (rva, len) = sec.aligned_rva_range();
+            if len == 0 {
+                continue;
+            }
+            let sec_addr = base.checked_add(rva).ok_or(MapError::AddressOverflow)?;
+            let sec_phys = PhysAddr::try_new(sec_addr).ok_or(MapError::AddressOverflow)?;
+            let flags = sec.page_flags();
+            mapper.map_identity_range_idempotent(sec_phys, len, flags, false)?;
+            let pages = (len / PAGE_SIZE_4K) as usize;
+            if flags == PageFlags::kernel_code() {
+                wx_code_pages += pages;
+            } else if flags == PageFlags::kernel_rodata() {
+                wx_rodata_pages += pages;
+            } else {
+                wx_data_pages += pages;
+            }
+        }
+    }
+
+    // 4. Carve explicit 4 KiB unmapped stack / sentinel guard pages.
+    let mut guard_pages_unmapped = 0usize;
+    for &g in guard_pages {
+        let aligned = VirtAddr::new_truncate(g.as_u64() & !(PAGE_SIZE_4K - 1));
+        if mapper.unmap_4k_splitting(aligned).is_ok() {
+            guard_pages_unmapped += 1;
+        }
+    }
+    // Guarantee null page 0x0 is unmapped.
+    if mapper.translate(VirtAddr::ZERO).is_some()
+        && mapper.unmap_4k_splitting(VirtAddr::ZERO).is_ok()
+    {
+        guard_pages_unmapped += 1;
+    }
+
+    Ok(HardenedTableReport {
+        pml4_phys,
+        wx_code_pages,
+        wx_rodata_pages,
+        wx_data_pages,
+        guard_pages_unmapped,
+    })
 }
 
 #[cfg(test)]
@@ -628,5 +982,101 @@ mod tests {
         assert!(flags.contains(PageFlags::WRITE_THROUGH));
         assert!(flags.contains(PageFlags::NO_EXECUTE));
         assert!(flags.contains(PageFlags::WRITABLE));
+    }
+
+    #[test]
+    fn hugepage_split_preserves_neighbors_and_enforces_wx_and_guard_pages() {
+        use crate::{
+            memory_map::MemoryRegion,
+            pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE},
+        };
+
+        let (mut mock, _unused) = MockPageTables::new();
+        let mut mmap = MemoryMap::new();
+        // 0x0..0x800_0000 (128 MiB usable RAM including null page 0x0 to test null-guard carving).
+        mmap.push(MemoryRegion::new(
+            PhysAddr::ZERO,
+            128 * 1024 * 1024,
+            MemoryRegionKind::Usable,
+        ))
+        .unwrap();
+        mmap.normalize().unwrap();
+
+        // Pretend UEFI loaded our PE image at 0x20_0000 (inside a 2 MiB hugepage!).
+        let image_base = PhysAddr::new(0x0020_0000);
+        let sections = [
+            PeSection {
+                name: *b".text\0\0\0",
+                virtual_address: 0x1000,
+                virtual_size: 0x2000,
+                characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            },
+            PeSection {
+                name: *b".rdata\0\0",
+                virtual_address: 0x3000,
+                virtual_size: 0x1000,
+                characteristics: IMAGE_SCN_MEM_READ,
+            },
+            PeSection {
+                name: *b".data\0\0\0",
+                virtual_address: 0x4000,
+                virtual_size: 0x1000,
+                characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            },
+        ];
+        let guard = VirtAddr::new(0x0040_2000);
+        let lapic = PhysAddr::new(0xFEE0_0000);
+
+        let report = build_hardened_identity_tables(
+            &mut mock,
+            &mmap,
+            &[(lapic, PAGE_SIZE_4K)],
+            Some(PeImageMap {
+                image_base,
+                size_of_headers: 0x400,
+                sections: &sections,
+            }),
+            &[guard],
+            true,
+        )
+        .expect("build hardened identity tables");
+
+        assert_eq!(report.wx_code_pages, 2);
+        assert_eq!(report.wx_rodata_pages, 2); // 1 header page + 1 .rdata page
+        assert_eq!(report.wx_data_pages, 1);
+        assert_eq!(report.guard_pages_unmapped, 1);
+
+        let mapper = PageTableMapper::new(report.pml4_phys, &mut mock);
+        // 1. Null page 0x0 must be UNMAPPED.
+        assert!(mapper.translate(VirtAddr::ZERO).is_none());
+        // 2. Page 0x1000 (neighbor of null page) is RW + NX.
+        let (_, _, f_low) = mapper.translate(VirtAddr::new(0x1000)).unwrap();
+        assert!(f_low.contains(PageFlags::WRITABLE));
+        assert!(f_low.contains(PageFlags::NO_EXECUTE));
+        // 3. PE header @ 0x20_0000 is RO + NX.
+        let (_, sz_hdr, f_hdr) = mapper.translate(VirtAddr::new(0x20_0000)).unwrap();
+        assert_eq!(sz_hdr, PageSize::Size4KiB);
+        assert!(!f_hdr.contains(PageFlags::WRITABLE));
+        assert!(f_hdr.contains(PageFlags::NO_EXECUTE));
+        // 4. `.text` @ 0x20_1000 is RX (executable, NOT writable).
+        let (_, _, f_text) = mapper.translate(VirtAddr::new(0x20_1000)).unwrap();
+        assert!(!f_text.contains(PageFlags::WRITABLE));
+        assert!(!f_text.contains(PageFlags::NO_EXECUTE));
+        // 5. `.rdata` @ 0x20_3000 is RO + NX.
+        let (_, _, f_ro) = mapper.translate(VirtAddr::new(0x20_3000)).unwrap();
+        assert!(!f_ro.contains(PageFlags::WRITABLE));
+        assert!(f_ro.contains(PageFlags::NO_EXECUTE));
+        // 6. `.data` @ 0x20_4000 is RW + NX.
+        let (_, _, f_data) = mapper.translate(VirtAddr::new(0x20_4000)).unwrap();
+        assert!(f_data.contains(PageFlags::WRITABLE));
+        assert!(f_data.contains(PageFlags::NO_EXECUTE));
+        // 7. Guard page @ 0x40_2000 is UNMAPPED while its neighbors 0x40_1000 & 0x40_3000 stay mapped!
+        assert!(mapper.translate(guard).is_none());
+        assert!(mapper.translate(VirtAddr::new(0x40_1000)).is_some());
+        assert!(mapper.translate(VirtAddr::new(0x40_3000)).is_some());
+        // 8. Local APIC MMIO @ 0xFEE0_0000 is uncacheable + NX.
+        let (_, _, f_mmio) = mapper.translate(VirtAddr::new(0xFEE0_0000)).unwrap();
+        assert!(f_mmio.contains(PageFlags::NO_CACHE));
+        assert!(f_mmio.contains(PageFlags::NO_EXECUTE));
     }
 }

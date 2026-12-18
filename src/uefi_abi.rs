@@ -60,6 +60,48 @@ pub const ACPI_TABLE_GUID: Guid = Guid {
     data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 };
 
+/// UEFI `EFI_LOADED_IMAGE_PROTOCOL` GUID (`5b1b31a1-9562-11d2-8e3f-00a0c969723b`).
+pub const LOADED_IMAGE_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x5b1b_31a1,
+    data2: 0x9562,
+    data3: 0x11d2,
+    data4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+/// Prefix of UEFI `EFI_LOADED_IMAGE_PROTOCOL` (UEFI Specification 2.10 §9.1).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct LoadedImageProtocol {
+    /// Protocol revision (`0x1000`).
+    pub revision: u32,
+    /// Padding on 64-bit targets.
+    pub _pad: u32,
+    /// Handle of the parent image.
+    pub parent_handle: Handle,
+    /// Pointer to the UEFI [`SystemTable`].
+    pub system_table: *const SystemTable,
+    /// Handle of the device from which this image was loaded.
+    pub device_handle: Handle,
+    /// Device path to the loaded image file.
+    pub file_path: *const c_void,
+    /// Reserved by UEFI specification.
+    pub reserved: *const c_void,
+    /// Size of `load_options` in bytes.
+    pub load_options_size: u32,
+    /// Padding on 64-bit targets.
+    pub _pad2: u32,
+    /// Optional load options buffer.
+    pub load_options: *const c_void,
+    /// Base physical/virtual address where UEFI loaded the PE/COFF image.
+    pub image_base: *const c_void,
+    /// Total loaded image size in bytes.
+    pub image_size: u64,
+    /// UEFI memory type of loaded image code.
+    pub image_code_type: u32,
+    /// UEFI memory type of loaded image data.
+    pub image_data_type: u32,
+}
+
 /// Standard UEFI table header (`EFI_TABLE_HEADER`).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -199,6 +241,13 @@ pub type GetMemoryMapFn = unsafe extern "efiapi" fn(
     descriptor_version: *mut u32,
 ) -> Status;
 
+/// Function pointer type for `EFI_BOOT_SERVICES.HandleProtocol`.
+pub type HandleProtocolFn = unsafe extern "efiapi" fn(
+    handle: Handle,
+    protocol: *const Guid,
+    interface: *mut *mut c_void,
+) -> Status;
+
 /// Function pointer type for `EFI_BOOT_SERVICES.ExitBootServices`.
 pub type ExitBootServicesFn =
     unsafe extern "efiapi" fn(image_handle: Handle, map_key: usize) -> Status;
@@ -231,7 +280,8 @@ pub struct BootServices {
     _install_protocol_interface: usize,
     _reinstall_protocol_interface: usize,
     _uninstall_protocol_interface: usize,
-    _handle_protocol: usize,
+    /// `EFI_BOOT_SERVICES.HandleProtocol` (offset 152 on 64-bit).
+    pub handle_protocol: HandleProtocolFn,
     _reserved: usize,
     _register_protocol_notify: usize,
     _locate_handle: usize,
@@ -244,6 +294,31 @@ pub struct BootServices {
     _unload_image: usize,
     /// `EFI_BOOT_SERVICES.ExitBootServices` (offset 232 on 64-bit).
     pub exit_boot_services: ExitBootServicesFn,
+}
+
+impl BootServices {
+    /// Queries `EFI_LOADED_IMAGE_PROTOCOL` for `image_handle` and returns the
+    /// loaded PE/COFF image's `(base_addr, size_bytes)`.
+    ///
+    /// Must be called **before** `ExitBootServices`.
+    ///
+    /// # Safety
+    ///
+    /// `self` and `image_handle` must be valid UEFI Boot Services pointers.
+    pub unsafe fn loaded_image(&self, image_handle: Handle) -> Option<(PhysAddr, u64)> {
+        let mut iface: *mut c_void = core::ptr::null_mut();
+        // SAFETY: Caller guarantees Boot Services are still active.
+        let status = unsafe {
+            (self.handle_protocol)(image_handle, &LOADED_IMAGE_PROTOCOL_GUID, &mut iface)
+        };
+        if !status.is_success() || iface.is_null() {
+            return None;
+        }
+        // SAFETY: Firmware populated `iface` with a valid `LoadedImageProtocol`.
+        let li = unsafe { &*(iface as *const LoadedImageProtocol) };
+        let base = PhysAddr::try_new(li.image_base as u64)?;
+        (li.image_size > 0).then_some((base, li.image_size))
+    }
 }
 
 impl SystemTable {
@@ -320,7 +395,10 @@ mod tests {
     fn boot_services_offsets_match_uefi_spec_64bit() {
         if core::mem::size_of::<usize>() == 8 {
             assert_eq!(core::mem::offset_of!(BootServices, get_memory_map), 56);
+            assert_eq!(core::mem::offset_of!(BootServices, handle_protocol), 152);
             assert_eq!(core::mem::offset_of!(BootServices, exit_boot_services), 232);
+            assert_eq!(core::mem::offset_of!(LoadedImageProtocol, image_base), 64);
+            assert_eq!(core::mem::offset_of!(LoadedImageProtocol, image_size), 72);
         }
     }
 

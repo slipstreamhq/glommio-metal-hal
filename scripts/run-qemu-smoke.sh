@@ -65,13 +65,13 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     QEMU_ACCEL_ARGS=(-enable-kvm -cpu host)
 fi
 
-echo "==> Booting in QEMU (q35, 4 vCPUs, 256 MiB RAM, OVMF)"
+echo "==> Booting in QEMU (q35, 4 vCPUs, 1 GiB RAM, OVMF)"
 set +e
 timeout 20s qemu-system-x86_64 \
     -machine q35 \
     "${QEMU_ACCEL_ARGS[@]}" \
     -smp 4 \
-    -m 256M \
+    -m 1G \
     -vga none \
     -display none \
     -monitor none \

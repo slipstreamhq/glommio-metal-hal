@@ -23,6 +23,18 @@ pub const MSR_GS_BASE: u32 = 0xC000_0101;
 /// `IA32_KERNEL_GS_BASE` MSR address.
 pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
+/// `IA32_EFER` Extended Feature Enable Register MSR address.
+pub const MSR_EFER: u32 = 0xC000_0080;
+
+/// `IA32_EFER.NXE` (bit 11): enables the page-table No-Execute (`NX`, bit 63) flag.
+pub const EFER_NXE: u64 = 1 << 11;
+
+/// `CR0.WP` (bit 16): enforces page-table read-only protection in Ring 0.
+pub const CR0_WP: u64 = 1 << 16;
+
+/// `CR4.PGE` (bit 7): enables Global TLB pages (`PageFlags::GLOBAL`).
+pub const CR4_PGE: u64 = 1 << 7;
+
 /// Default COM1 16550 UART I/O base port.
 pub const COM1_PORT: u16 = 0x03F8;
 
@@ -129,6 +141,17 @@ pub fn has_1gib_pages() -> bool {
     }
     let res = cpuid(0x8000_0001);
     (res.edx & (1 << 26)) != 0
+}
+
+/// Returns whether `CPUID` advertises No-Execute (`NX` / `XD`, `leaf 0x8000_0001, EDX bit 20`).
+#[inline]
+pub fn has_nx() -> bool {
+    let max_ext = cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0001 {
+        return false;
+    }
+    let res = cpuid(0x8000_0001);
+    (res.edx & (1 << 20)) != 0
 }
 
 /// Returns whether `CPUID` advertises invariant TSC (`leaf 0x8000_0007, EDX bit 8`).
@@ -315,6 +338,127 @@ pub unsafe fn invlpg(virt: VirtAddr) {
     // SAFETY: Caller guarantees CPL 0; `invlpg` never faults on any address.
     unsafe {
         asm!("invlpg [{}]", in(reg) virt.as_u64(), options(nostack, preserves_flags));
+    }
+}
+
+/// Reads control register `CR0`.
+///
+/// # Safety
+///
+/// Must execute at CPL 0.
+#[inline]
+pub unsafe fn read_cr0() -> u64 {
+    let val: u64;
+    // SAFETY: Caller guarantees CPL 0.
+    unsafe {
+        asm!("mov {}, cr0", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+/// Writes control register `CR0`.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with a value that preserves paging/protected-mode invariants.
+#[inline]
+pub unsafe fn write_cr0(val: u64) {
+    // SAFETY: Caller guarantees CPL 0 and valid CR0 flags.
+    unsafe {
+        asm!("mov cr0, {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Reads faulting linear address from `CR2` (valid inside a `#PF` page-fault handler).
+///
+/// # Safety
+///
+/// Must execute at CPL 0.
+#[inline]
+pub unsafe fn read_cr2() -> u64 {
+    let val: u64;
+    // SAFETY: Caller guarantees CPL 0.
+    unsafe {
+        asm!("mov {}, cr2", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+/// Reads control register `CR4`.
+///
+/// # Safety
+///
+/// Must execute at CPL 0.
+#[inline]
+pub unsafe fn read_cr4() -> u64 {
+    let val: u64;
+    // SAFETY: Caller guarantees CPL 0.
+    unsafe {
+        asm!("mov {}, cr4", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+/// Writes control register `CR4`.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with valid `CR4` bits supported by the CPU.
+#[inline]
+pub unsafe fn write_cr4(val: u64) {
+    // SAFETY: Caller guarantees CPL 0 and valid CR4 flags.
+    unsafe {
+        asm!("mov cr4, {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Enables hardware No-Execute (`IA32_EFER.NXE`), Ring-0 Write-Protect
+/// (`CR0.WP`), and Global TLB pages (`CR4.PGE`).
+///
+/// Must be called **before** loading any page table with [`PageFlags::NO_EXECUTE`](crate::paging::PageFlags::NO_EXECUTE)
+/// bits set into `CR3`, otherwise hardware raises a reserved-bit `#PF`.
+///
+/// Returns `true` if `IA32_EFER.NXE` was enabled (CPU supports NX).
+///
+/// # Safety
+///
+/// Must execute at CPL 0 on x86_64.
+pub unsafe fn enable_nx_and_write_protect() -> bool {
+    // SAFETY: Caller guarantees CPL 0.
+    unsafe {
+        let cr0 = read_cr0();
+        if (cr0 & CR0_WP) == 0 {
+            write_cr0(cr0 | CR0_WP);
+        }
+        let cr4 = read_cr4();
+        if (cr4 & CR4_PGE) == 0 {
+            write_cr4(cr4 | CR4_PGE);
+        }
+        if has_nx() {
+            let efer = rdmsr(MSR_EFER);
+            if (efer & EFER_NXE) == 0 {
+                wrmsr(MSR_EFER, efer | EFER_NXE);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Enables `CR0.WP`, `CR4.PGE`, and `IA32_EFER.NXE`, then atomically switches
+/// `CR3` to `new_pml4`.
+///
+/// # Safety
+///
+/// Must execute at CPL 0; `new_pml4` must identity-map the executing `.text`,
+/// active stack, and live data identically across the `CR3` switch.
+pub unsafe fn activate_hardened_page_tables(new_pml4: PhysAddr) -> bool {
+    // SAFETY: Caller guarantees CPL 0 and valid hardened PML4.
+    unsafe {
+        let nx_ok = enable_nx_and_write_protect();
+        write_cr3(new_pml4);
+        nx_ok
     }
 }
 
