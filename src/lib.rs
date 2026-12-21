@@ -24,6 +24,7 @@ pub mod acpi;
 pub mod addr;
 pub mod arch;
 pub mod boot_info;
+pub mod crypto_caps;
 pub mod frame_alloc;
 pub mod ipi;
 pub mod memory_map;

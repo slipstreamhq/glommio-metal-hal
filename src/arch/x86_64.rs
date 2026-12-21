@@ -29,11 +29,32 @@ pub const MSR_EFER: u32 = 0xC000_0080;
 /// `IA32_EFER.NXE` (bit 11): enables the page-table No-Execute (`NX`, bit 63) flag.
 pub const EFER_NXE: u64 = 1 << 11;
 
+/// `CR0.MP` (bit 1): monitor coprocessor (required alongside `CR0.EM = 0` for SSE).
+pub const CR0_MP: u64 = 1 << 1;
+
+/// `CR0.EM` (bit 2): x87/SSE emulation (must be `0` to execute SSE/AES-NI/AVX).
+pub const CR0_EM: u64 = 1 << 2;
+
+/// `CR0.TS` (bit 3): task-switched flag (cleared so SIMD never raises `#NM`).
+pub const CR0_TS: u64 = 1 << 3;
+
 /// `CR0.WP` (bit 16): enforces page-table read-only protection in Ring 0.
 pub const CR0_WP: u64 = 1 << 16;
 
 /// `CR4.PGE` (bit 7): enables Global TLB pages (`PageFlags::GLOBAL`).
 pub const CR4_PGE: u64 = 1 << 7;
+
+/// `CR4.OSFXSR` (bit 9): enables SSE/SSE2/SSSE3/SSE4/AES-NI/PCLMULQDQ/SHA-NI.
+pub const CR4_OSFXSR: u64 = 1 << 9;
+
+/// `CR4.OSXMMEXCPT` (bit 10): enables unmasked SIMD floating-point exceptions.
+pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
+
+/// `CR4.OSXSAVE` (bit 18): enables `XGETBV`/`XSETBV` and `XCR0` AVX state.
+pub const CR4_OSXSAVE: u64 = 1 << 18;
+
+/// `XCR0` bit mask enabling x87 (bit 0), SSE/XMM (bit 1), and AVX/YMM (bit 2).
+pub const XCR0_SSE_AVX_MASK: u64 = 0b111;
 
 /// Default COM1 16550 UART I/O base port.
 pub const COM1_PORT: u16 = 0x03F8;
@@ -100,6 +121,114 @@ impl TickSource for RdtscSource {
 fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
     // SAFETY: `CPUID` is universally supported on x86_64.
     unsafe { core::arch::x86_64::__cpuid(leaf) }
+}
+
+/// Wrapper around `core::arch::x86_64::__cpuid_count` for Rust 1.92+ compatibility.
+#[inline]
+#[allow(unused_unsafe)]
+fn cpuid_count(leaf: u32, sub_leaf: u32) -> core::arch::x86_64::CpuidResult {
+    // SAFETY: `CPUID` is universally supported on x86_64.
+    unsafe { core::arch::x86_64::__cpuid_count(leaf, sub_leaf) }
+}
+
+/// Reads Extended Control Register 0 (`XCR0`) via `XGETBV`.
+///
+/// # Safety
+///
+/// Requires `CPUID.01H:ECX.XSAVE[26] == 1` and `CPUID.01H:ECX.OSXSAVE[27] == 1`.
+#[inline]
+pub unsafe fn read_xcr0() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: Caller guarantees CPUID advertises XSAVE + OSXSAVE.
+    unsafe {
+        asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Writes Extended Control Register 0 (`XCR0`) via `XSETBV`.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with `CR4.OSXSAVE == 1` and a valid supported `XCR0`
+/// bitmask (bit 0 = x87 must stay `1`).
+#[inline]
+pub unsafe fn write_xcr0(val: u64) {
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    // SAFETY: Caller guarantees CPL 0, `CR4.OSXSAVE == 1`, and supported bits.
+    unsafe {
+        asm!(
+            "xsetbv",
+            in("ecx") 0u32,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Enables SSE/XMM (`CR0.EM=0, CR0.TS=0, CR0.MP=1, CR4.OSFXSR=1, CR4.OSXMMEXCPT=1`)
+/// and, when hardware advertises `XSAVE` + `AVX`, enables `CR4.OSXSAVE` and
+/// `XCR0[2:0] = 0b111` (x87 + SSE + AVX/AVX2) on the calling CPU core.
+///
+/// Returns `true` if OS AVX/AVX2 register state (`XCR0[2:1]`) is active.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 on x86_64 (on both BSP and every AP core).
+pub unsafe fn enable_simd_xsave() -> bool {
+    // SAFETY: Caller guarantees CPL 0.
+    unsafe {
+        let cr0 = (read_cr0() & !(CR0_EM | CR0_TS)) | CR0_MP;
+        write_cr0(cr0);
+        let mut cr4 = read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        let leaf1_ecx = cpuid(1).ecx;
+        let has_xsave = (leaf1_ecx & (1 << 26)) != 0;
+        let has_avx = (leaf1_ecx & (1 << 28)) != 0;
+        if has_xsave && has_avx {
+            cr4 |= CR4_OSXSAVE;
+            write_cr4(cr4);
+            let xcr0 = read_xcr0();
+            if (xcr0 & XCR0_SSE_AVX_MASK) != XCR0_SSE_AVX_MASK {
+                write_xcr0(xcr0 | XCR0_SSE_AVX_MASK);
+            }
+            true
+        } else {
+            write_cr4(cr4);
+            false
+        }
+    }
+}
+
+/// Detects `x86_64` hardware crypto extensions (`SSSE3`, `SSE4.1`, `AES-NI`,
+/// `PCLMULQDQ`, `AVX`, `AVX2`, `SHA-NI`) via `CPUID` and safe `XGETBV`.
+pub fn detect_crypto_features() -> crate::crypto_caps::CryptoFeatures {
+    let max_leaf = cpuid(0).eax;
+    if max_leaf < 1 {
+        return crate::crypto_caps::CryptoFeatures::NONE;
+    }
+    let leaf1_ecx = cpuid(1).ecx;
+    let leaf7_ebx = if max_leaf >= 7 {
+        cpuid_count(7, 0).ebx
+    } else {
+        0
+    };
+    let xsave_os = (leaf1_ecx & ((1 << 26) | (1 << 27))) == ((1 << 26) | (1 << 27));
+    let xcr0 = if xsave_os {
+        // SAFETY: Both `CPUID.01H:ECX.XSAVE[26]` and `OSXSAVE[27]` are set.
+        unsafe { read_xcr0() }
+    } else {
+        0
+    };
+    crate::crypto_caps::CryptoFeatures::from_x86_cpuid(leaf1_ecx, leaf7_ebx, xcr0)
 }
 
 /// Probes `CPUID` leaves `0x15` and `0x16` to calibrate the TSC frequency
@@ -859,6 +988,9 @@ mod tests {
         let _ = has_invariant_tsc();
         let _ = has_tsc_deadline();
         let _ = cpuid_initial_apic_id();
+        let caps = detect_crypto_features();
+        assert!(!caps.arm_aes);
+        assert!(!caps.arm_sha2);
         if has_rdrand() {
             assert!(rdrand64().is_some());
         }

@@ -231,6 +231,40 @@ pub unsafe fn enable_fp_simd() {
     }
 }
 
+/// Reads `ID_AA64ISAR0_EL1` (AArch64 Instruction Set Attribute Register 0),
+/// advertising ARMv8 `AES`, `PMULL`, `SHA1`, and `SHA2` extensions.
+///
+/// # Safety
+///
+/// Must execute at EL1 or higher (or under a kernel such as Linux 4.11+ that
+/// traps and emulates `MRS ID_AA64ISAR0_EL1` for EL0).
+#[inline(always)]
+pub unsafe fn read_id_aa64isar0_el1() -> u64 {
+    let val: u64;
+    // SAFETY: Caller guarantees EL1+ or emulated `ID_AA64ISAR0_EL1` access.
+    unsafe {
+        asm!("mrs {}, id_aa64isar0_el1", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+/// Detects ARMv8 hardware crypto extensions (`AES`, `PMULL`, `SHA2`) from
+/// `ID_AA64ISAR0_EL1`.
+#[inline]
+pub fn detect_crypto_features() -> crate::crypto_caps::CryptoFeatures {
+    #[cfg(any(target_os = "uefi", target_os = "none", target_os = "linux"))]
+    {
+        // SAFETY: Bare-metal `uefi`/`none` executes at EL1; Linux emulates
+        // `MRS ID_AA64ISAR0_EL1` for userspace processes.
+        let isar0 = unsafe { read_id_aa64isar0_el1() };
+        crate::crypto_caps::CryptoFeatures::from_aarch64_isar0(isar0)
+    }
+    #[cfg(not(any(target_os = "uefi", target_os = "none", target_os = "linux")))]
+    {
+        crate::crypto_caps::CryptoFeatures::NONE
+    }
+}
+
 /// Reads `SCTLR_EL1`.
 ///
 /// # Safety
