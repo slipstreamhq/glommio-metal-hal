@@ -666,6 +666,35 @@ pub unsafe fn outb(port: u16, val: u8) {
     }
 }
 
+/// Reads a 16-bit word from x86 I/O port `port` (`IN AX, DX`).
+///
+/// # Safety
+///
+/// Must execute at CPL 0 (or with I/O port permission) and target a valid
+/// hardware port.
+#[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let val: u16;
+    // SAFETY: Caller guarantees privilege and valid hardware I/O port.
+    unsafe {
+        asm!("in ax, dx", out("ax") val, in("dx") port, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+/// Writes a 16-bit word to x86 I/O port `port` (`OUT DX, AX`).
+///
+/// # Safety
+///
+/// Must execute at CPL 0 and target a valid hardware port.
+#[inline]
+pub unsafe fn outw(port: u16, val: u16) {
+    // SAFETY: Caller guarantees privilege and valid hardware I/O port.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Writes a 32-bit doubleword to x86 I/O port `port` (`OUT DX, EAX`).
 ///
 /// # Safety
@@ -676,6 +705,40 @@ pub unsafe fn outl(port: u16, val: u32) {
     // SAFETY: Caller guarantees privilege and valid hardware I/O port.
     unsafe {
         asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Transitions an x86_64 machine into ACPI soft power-off (`S5`) by writing
+/// `((slp_typ & 0x7) << 10) | ACPI_PM1_CNT_SLP_EN` to `PM1a_CNT_BLK` (and
+/// optionally `PM1b_CNT_BLK`), then disables interrupts and halts forever.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with valid ACPI FADT `PM1a_CNT_BLK` / `PM1b_CNT_BLK`
+/// I/O ports and `\_S5_` sleep type values.
+pub unsafe fn acpi_s5_power_off(
+    pm1a_cnt_blk: u16,
+    pm1b_cnt_blk: u16,
+    slp_typa: u8,
+    slp_typb: u8,
+) -> ! {
+    use crate::acpi::ACPI_PM1_CNT_SLP_EN;
+
+    // SAFETY: Caller guarantees CPL 0 and valid FADT PM1 control ports.
+    unsafe {
+        disable_interrupts();
+        if pm1a_cnt_blk != 0 {
+            let cmd_a = (u16::from(slp_typa & 0x07) << 10) | ACPI_PM1_CNT_SLP_EN;
+            outw(pm1a_cnt_blk, cmd_a);
+        }
+        if pm1b_cnt_blk != 0 {
+            let cmd_b = (u16::from(slp_typb & 0x07) << 10) | ACPI_PM1_CNT_SLP_EN;
+            outw(pm1b_cnt_blk, cmd_b);
+        }
+        loop {
+            disable_interrupts();
+            halt();
+        }
     }
 }
 

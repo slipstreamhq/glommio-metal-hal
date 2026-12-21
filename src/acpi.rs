@@ -816,6 +816,193 @@ pub fn parse_spcr(bytes: &[u8]) -> Result<SpcrInfo, AcpiError> {
     })
 }
 
+/// ACPI `PM1_STS` bit 8 (`PWRBTN_STS`): latched by firmware/hypervisor (QEMU
+/// `system_powerdown`, AWS EC2 Nitro `stop-instances` / `terminate-instances`)
+/// when the virtual ACPI power button is pressed. Write `1` to clear (W1C).
+pub const ACPI_PM1_STS_PWRBTN: u16 = 1 << 8;
+
+/// ACPI `PM1_CNT` bit 13 (`SLP_EN`): writing `((slp_typ & 0x7) << 10) | SLP_EN`
+/// transitions the system into sleep state S5 (soft power-off).
+pub const ACPI_PM1_CNT_SLP_EN: u16 = 1 << 13;
+
+/// Power-management I/O register blocks and S5 sleep types extracted from ACPI
+/// FADT (`"FACP"`) and DSDT (`"DSDT"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FadtPowerInfo {
+    /// I/O port address of `PM1a_EVT_BLK` (`PM1a_STS` is at offset `0`), or `0` if absent.
+    pub pm1a_evt_blk: u16,
+    /// Optional I/O port address of `PM1b_EVT_BLK`, or `0` if absent.
+    pub pm1b_evt_blk: u16,
+    /// I/O port address of `PM1a_CNT_BLK`, or `0` if absent.
+    pub pm1a_cnt_blk: u16,
+    /// Optional I/O port address of `PM1b_CNT_BLK`, or `0` if absent.
+    pub pm1b_cnt_blk: u16,
+    /// Physical address of the ACPI DSDT table (`X_DSDT` when non-zero, else 32-bit `DSDT`).
+    pub dsdt_addr: Option<PhysAddr>,
+    /// S5 `SLP_TYPa` (`0..=7`) parsed from DSDT `\_S5_` package (if discovered).
+    pub slp_typa: Option<u8>,
+    /// S5 `SLP_TYPb` (`0..=7`) parsed from DSDT `\_S5_` package (if discovered).
+    pub slp_typb: Option<u8>,
+    /// `true` if FADT `Flags` bit 4 (`PWR_BUTTON`) is `0`, indicating a fixed
+    /// hardware power button in `PM1_STS.PWRBTN_STS`.
+    pub fixed_power_button: bool,
+    /// `true` if FADT `Flags` bit 20 (`HW_REDUCED_ACPI`) is set.
+    pub hw_reduced: bool,
+}
+
+fn read_gas_io_port(table: &[u8], offset: usize) -> Option<u16> {
+    if offset + 12 > table.len() {
+        return None;
+    }
+    let addr_space = table[offset];
+    let addr = read_u64_le(table, offset + 4)?;
+    // Address Space ID 1 = System I/O; port must fit in 16-bit x86 I/O space.
+    if addr_space == 1 && addr != 0 && addr <= u64::from(u16::MAX) {
+        Some(addr as u16)
+    } else {
+        None
+    }
+}
+
+/// Parses x86/ACPI power-management register addresses (`PM1a`/`PM1b` event
+/// and control blocks, DSDT address, and fixed power-button flags) from an
+/// ACPI FADT (`"FACP"`).
+pub fn parse_fadt_power(bytes: &[u8]) -> Result<FadtPowerInfo, AcpiError> {
+    let (hdr, table) = parse_sdt_header(bytes)?;
+    if &hdr.signature != b"FACP" {
+        return Err(AcpiError::BadSignature);
+    }
+    if table.len() < 116 {
+        return Err(AcpiError::InvalidLength);
+    }
+
+    let dsdt32 = read_u32_le(table, 40).ok_or(AcpiError::Truncated)?;
+    let pm1a_evt_32 = read_u32_le(table, 56).ok_or(AcpiError::Truncated)?;
+    let pm1b_evt_32 = read_u32_le(table, 60).ok_or(AcpiError::Truncated)?;
+    let pm1a_cnt_32 = read_u32_le(table, 64).ok_or(AcpiError::Truncated)?;
+    let pm1b_cnt_32 = read_u32_le(table, 68).ok_or(AcpiError::Truncated)?;
+    let flags = read_u32_le(table, 112).ok_or(AcpiError::Truncated)?;
+
+    let x_dsdt = if table.len() >= 148 {
+        read_u64_le(table, 140).unwrap_or(0)
+    } else {
+        0
+    };
+    let dsdt_raw = if x_dsdt != 0 {
+        x_dsdt
+    } else {
+        u64::from(dsdt32)
+    };
+    let dsdt_addr = if dsdt_raw != 0 {
+        PhysAddr::try_new(dsdt_raw)
+    } else {
+        None
+    };
+
+    let to_u16_port = |v: u32| -> u16 {
+        if v <= u32::from(u16::MAX) {
+            v as u16
+        } else {
+            0
+        }
+    };
+
+    let pm1a_evt_blk = read_gas_io_port(table, 148).unwrap_or_else(|| to_u16_port(pm1a_evt_32));
+    let pm1b_evt_blk = read_gas_io_port(table, 160).unwrap_or_else(|| to_u16_port(pm1b_evt_32));
+    let pm1a_cnt_blk = read_gas_io_port(table, 172).unwrap_or_else(|| to_u16_port(pm1a_cnt_32));
+    let pm1b_cnt_blk = read_gas_io_port(table, 184).unwrap_or_else(|| to_u16_port(pm1b_cnt_32));
+
+    Ok(FadtPowerInfo {
+        pm1a_evt_blk,
+        pm1b_evt_blk,
+        pm1a_cnt_blk,
+        pm1b_cnt_blk,
+        dsdt_addr,
+        slp_typa: None,
+        slp_typb: None,
+        fixed_power_button: (flags & (1 << 4)) == 0,
+        hw_reduced: (flags & (1 << 20)) != 0,
+    })
+}
+
+fn parse_aml_integer_u8(aml: &[u8], pos: &mut usize) -> Option<u8> {
+    let op = *aml.get(*pos)?;
+    *pos += 1;
+    match op {
+        0x00 => Some(0), // ZeroOp
+        0x01 => Some(1), // OneOp
+        0x0A => {
+            // BytePrefix
+            let v = *aml.get(*pos)?;
+            *pos += 1;
+            Some(v)
+        }
+        0x0B => {
+            // WordPrefix
+            let lo = *aml.get(*pos)?;
+            let _hi = *aml.get(*pos + 1)?;
+            *pos += 2;
+            Some(lo)
+        }
+        0x0C => {
+            // DWordPrefix
+            let b0 = *aml.get(*pos)?;
+            let _ = aml.get(*pos + 3)?;
+            *pos += 4;
+            Some(b0)
+        }
+        _ => None,
+    }
+}
+
+/// Parses `(SLP_TYPa, SLP_TYPb)` from the ACPI DSDT `"_S5_"` AML package.
+///
+/// Works across QEMU Q35 (`SLP_TYPa = 0`), QEMU i440fx (`SLP_TYPa = 5`),
+/// AWS EC2 Nitro, and standard PC firmware without a full AML interpreter.
+pub fn parse_dsdt_s5_sleep_types(bytes: &[u8]) -> Option<(u8, u8)> {
+    let (hdr, table) = parse_sdt_header(bytes).ok()?;
+    if &hdr.signature != b"DSDT" || table.len() <= 36 {
+        return None;
+    }
+    let aml = &table[36..];
+    for idx in 0..aml.len().saturating_sub(6) {
+        if &aml[idx..idx + 4] != b"_S5_" {
+            continue;
+        }
+        // Require NameOp (0x08) immediately before "_S5_" or "\_S5_" (0x08 0x5C).
+        let valid_prefix = (idx >= 1 && aml[idx - 1] == 0x08)
+            || (idx >= 2 && aml[idx - 2] == 0x08 && aml[idx - 1] == 0x5C);
+        if !valid_prefix {
+            continue;
+        }
+        let mut pos = idx + 4;
+        if *aml.get(pos)? != 0x12 {
+            // PackageOp
+            continue;
+        }
+        pos += 1;
+        // AML PkgLength: high 2 bits give the count of following length bytes (0..=3).
+        let lead = *aml.get(pos)?;
+        let extra_len_bytes = ((lead >> 6) & 0x03) as usize;
+        pos = pos.checked_add(1 + extra_len_bytes)?;
+        let num_elements = *aml.get(pos)?;
+        pos += 1;
+        if num_elements == 0 {
+            continue;
+        }
+        let typa = parse_aml_integer_u8(aml, &mut pos)?;
+        let typb = if num_elements >= 2 {
+            parse_aml_integer_u8(aml, &mut pos).unwrap_or(typa)
+        } else {
+            typa
+        };
+        if typa <= 7 && typb <= 7 {
+            return Some((typa, typb));
+        }
+    }
+    None
+}
+
 /// ARM64 boot architecture flags extracted from ACPI FADT (`"FACP"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FadtArmInfo {
@@ -1246,5 +1433,52 @@ mod tests {
         let fadt_arm = parse_fadt_arm(&fadt_raw).unwrap();
         assert!(fadt_arm.psci_compliant);
         assert!(fadt_arm.psci_use_hvc);
+    }
+
+    #[test]
+    fn parses_fadt_power_and_dsdt_s5_sleep_types() {
+        // Build a Rev-2 FADT with PM1a_EVT_BLK = 0x0600, PM1a_CNT_BLK = 0x0604,
+        // DSDT = 0x7FFE_0000, fixed power button (flags bit 4 = 0).
+        let mut fadt_body = [0u8; 164];
+        // Table offset 40 -> body offset 4 (DSDT)
+        fadt_body[4..8].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        // Table offset 56 -> body offset 20 (PM1a_EVT_BLK)
+        fadt_body[20..24].copy_from_slice(&0x0600u32.to_le_bytes());
+        // Table offset 64 -> body offset 28 (PM1a_CNT_BLK)
+        fadt_body[28..32].copy_from_slice(&0x0604u32.to_le_bytes());
+        // Table offset 112 -> body offset 76 (Flags = 0 -> fixed power button)
+        fadt_body[76..80].copy_from_slice(&0u32.to_le_bytes());
+        // Table offset 140 -> body offset 104 (X_DSDT = 0x1_0000_2000)
+        fadt_body[104..112].copy_from_slice(&0x1_0000_2000u64.to_le_bytes());
+        // Table offset 172 -> body offset 136 (X_PM1a_CNT_BLK GAS: System I/O 0x0604)
+        fadt_body[136] = 1; // System I/O
+        fadt_body[140..148].copy_from_slice(&0x0604u64.to_le_bytes());
+        let fadt_raw = finalize_sdt(b"FACP", &fadt_body);
+
+        let pwr = parse_fadt_power(&fadt_raw).unwrap();
+        assert_eq!(pwr.pm1a_evt_blk, 0x0600);
+        assert_eq!(pwr.pm1a_cnt_blk, 0x0604);
+        assert_eq!(pwr.pm1b_evt_blk, 0);
+        assert_eq!(pwr.pm1b_cnt_blk, 0);
+        assert_eq!(pwr.dsdt_addr, Some(PhysAddr::new(0x1_0000_2000)));
+        assert!(pwr.fixed_power_button);
+        assert!(!pwr.hw_reduced);
+
+        // QEMU Q35 style DSDT: Name(\_S5_, Package(4){ Zero, Zero, Zero, Zero })
+        let dsdt_q35 = finalize_sdt(
+            b"DSDT",
+            &[0x08, 0x5C, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x04, 0x00, 0x00, 0x00, 0x00],
+        );
+        assert_eq!(parse_dsdt_s5_sleep_types(&dsdt_q35), Some((0, 0)));
+
+        // i440fx / AWS Nitro style DSDT: Name(_S5_, Package(4){ 0x05, 0x05, 0, 0 })
+        let dsdt_nitro = finalize_sdt(
+            b"DSDT",
+            &[
+                0x10, 0x00, // dummy prefix
+                0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00,
+            ],
+        );
+        assert_eq!(parse_dsdt_s5_sleep_types(&dsdt_nitro), Some((5, 5)));
     }
 }
