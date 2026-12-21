@@ -821,6 +821,15 @@ pub fn parse_spcr(bytes: &[u8]) -> Result<SpcrInfo, AcpiError> {
 /// when the virtual ACPI power button is pressed. Write `1` to clear (W1C).
 pub const ACPI_PM1_STS_PWRBTN: u16 = 1 << 8;
 
+/// ACPI `PM1_EN` bit 8 (`PWRBTN_EN`): enables `PM1_STS.PWRBTN_STS` latching
+/// on virtual/hardware power-button press (offset `PM1_EVT_LEN / 2` inside
+/// `PM1a_EVT_BLK` / `PM1b_EVT_BLK`).
+pub const ACPI_PM1_EN_PWRBTN: u16 = 1 << 8;
+
+/// ACPI `PM1_CNT` bit 0 (`SCI_EN`): indicates the chipset/hypervisor is in
+/// ACPI mode (entered by writing `FADT.ACPI_ENABLE` to `FADT.SMI_CMD`).
+pub const ACPI_PM1_CNT_SCI_EN: u16 = 1 << 0;
+
 /// ACPI `PM1_CNT` bit 13 (`SLP_EN`): writing `((slp_typ & 0x7) << 10) | SLP_EN`
 /// transitions the system into sleep state S5 (soft power-off).
 pub const ACPI_PM1_CNT_SLP_EN: u16 = 1 << 13;
@@ -833,10 +842,16 @@ pub struct FadtPowerInfo {
     pub pm1a_evt_blk: u16,
     /// Optional I/O port address of `PM1b_EVT_BLK`, or `0` if absent.
     pub pm1b_evt_blk: u16,
+    /// Byte length of each `PM1_EVT_BLK` (minimum `4`; `PM1_EN` is at offset `pm1_evt_len / 2`).
+    pub pm1_evt_len: u8,
     /// I/O port address of `PM1a_CNT_BLK`, or `0` if absent.
     pub pm1a_cnt_blk: u16,
     /// Optional I/O port address of `PM1b_CNT_BLK`, or `0` if absent.
     pub pm1b_cnt_blk: u16,
+    /// System Management Interrupt command port (`FADT.SMI_CMD`), or `0` if absent.
+    pub smi_cmd: u16,
+    /// Byte written to `smi_cmd` to enable ACPI mode (`FADT.ACPI_ENABLE`), or `0` if unused.
+    pub acpi_enable: u8,
     /// Physical address of the ACPI DSDT table (`X_DSDT` when non-zero, else 32-bit `DSDT`).
     pub dsdt_addr: Option<PhysAddr>,
     /// S5 `SLP_TYPa` (`0..=7`) parsed from DSDT `\_S5_` package (if discovered).
@@ -877,10 +892,13 @@ pub fn parse_fadt_power(bytes: &[u8]) -> Result<FadtPowerInfo, AcpiError> {
     }
 
     let dsdt32 = read_u32_le(table, 40).ok_or(AcpiError::Truncated)?;
+    let smi_cmd_32 = read_u32_le(table, 48).ok_or(AcpiError::Truncated)?;
+    let acpi_enable = *table.get(52).ok_or(AcpiError::Truncated)?;
     let pm1a_evt_32 = read_u32_le(table, 56).ok_or(AcpiError::Truncated)?;
     let pm1b_evt_32 = read_u32_le(table, 60).ok_or(AcpiError::Truncated)?;
     let pm1a_cnt_32 = read_u32_le(table, 64).ok_or(AcpiError::Truncated)?;
     let pm1b_cnt_32 = read_u32_le(table, 68).ok_or(AcpiError::Truncated)?;
+    let pm1_evt_len = (*table.get(88).ok_or(AcpiError::Truncated)?).max(4);
     let flags = read_u32_le(table, 112).ok_or(AcpiError::Truncated)?;
 
     let x_dsdt = if table.len() >= 148 {
@@ -915,8 +933,11 @@ pub fn parse_fadt_power(bytes: &[u8]) -> Result<FadtPowerInfo, AcpiError> {
     Ok(FadtPowerInfo {
         pm1a_evt_blk,
         pm1b_evt_blk,
+        pm1_evt_len,
         pm1a_cnt_blk,
         pm1b_cnt_blk,
+        smi_cmd: to_u16_port(smi_cmd_32),
+        acpi_enable,
         dsdt_addr,
         slp_typa: None,
         slp_typb: None,
@@ -1442,10 +1463,15 @@ mod tests {
         let mut fadt_body = [0u8; 164];
         // Table offset 40 -> body offset 4 (DSDT)
         fadt_body[4..8].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        // Table offset 48 -> body offset 12 (SMI_CMD = 0xB2, ACPI_ENABLE = 0x02)
+        fadt_body[12..16].copy_from_slice(&0x00B2u32.to_le_bytes());
+        fadt_body[16] = 0x02;
         // Table offset 56 -> body offset 20 (PM1a_EVT_BLK)
         fadt_body[20..24].copy_from_slice(&0x0600u32.to_le_bytes());
         // Table offset 64 -> body offset 28 (PM1a_CNT_BLK)
         fadt_body[28..32].copy_from_slice(&0x0604u32.to_le_bytes());
+        // Table offset 88 -> body offset 52 (PM1_EVT_LEN = 4)
+        fadt_body[52] = 4;
         // Table offset 112 -> body offset 76 (Flags = 0 -> fixed power button)
         fadt_body[76..80].copy_from_slice(&0u32.to_le_bytes());
         // Table offset 140 -> body offset 104 (X_DSDT = 0x1_0000_2000)
@@ -1457,9 +1483,12 @@ mod tests {
 
         let pwr = parse_fadt_power(&fadt_raw).unwrap();
         assert_eq!(pwr.pm1a_evt_blk, 0x0600);
+        assert_eq!(pwr.pm1_evt_len, 4);
         assert_eq!(pwr.pm1a_cnt_blk, 0x0604);
         assert_eq!(pwr.pm1b_evt_blk, 0);
         assert_eq!(pwr.pm1b_cnt_blk, 0);
+        assert_eq!(pwr.smi_cmd, 0x00B2);
+        assert_eq!(pwr.acpi_enable, 0x02);
         assert_eq!(pwr.dsdt_addr, Some(PhysAddr::new(0x1_0000_2000)));
         assert!(pwr.fixed_power_button);
         assert!(!pwr.hw_reduced);
