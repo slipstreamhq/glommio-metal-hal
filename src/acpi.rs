@@ -749,17 +749,43 @@ pub fn parse_mcfg(bytes: &[u8]) -> Result<McfgInfo, AcpiError> {
     Ok(info)
 }
 
-/// Parsed ACPI SPCR (`"SPCR"`) serial console descriptor (e.g., ARM64 PL011 UART).
+/// Parsed ACPI SPCR (`"SPCR"`) serial console descriptor (e.g., ARM64 PL011
+/// or 16550 MMIO UART).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpcrInfo {
-    /// SPCR interface type (`3` = ARM PL011, `13`/`14` = ARM SBSA Generic UART,
-    /// `0`/`1` = 16550).
+    /// SPCR interface type (`0x03` = ARM PL011, `0x0D`/`0x0E` = ARM SBSA
+    /// Generic UART, `0x00`/`0x01`/`0x12` = 16550-compatible UART).
     pub interface_type: u8,
     /// Generic Address Structure address space ID (`0` = System Memory MMIO,
     /// `1` = System I/O).
     pub address_space_id: u8,
+    /// Generic Address Structure register bit width (table byte 41).
+    pub reg_bit_width: u8,
+    /// Generic Address Structure access size (table byte 43: `0`/`1` = 8-bit,
+    /// `2` = 16-bit, `3` = 32-bit, `4` = 64-bit).
+    pub reg_access_size: u8,
     /// Physical MMIO base address when `address_space_id == 0` and non-zero.
     pub mmio_base: Option<PhysAddr>,
+}
+
+impl SpcrInfo {
+    /// Returns `true` if `interface_type` designates an ARM PL011 / SBSA
+    /// Generic UART (`0x03`, `0x0D`, `0x0E`, or `0x10`).
+    #[inline]
+    pub const fn is_pl011(self) -> bool {
+        matches!(self.interface_type, 0x03 | 0x0D | 0x0E | 0x10)
+    }
+
+    /// Returns the MMIO register access stride in bytes (`1`, `2`, or `4`)
+    /// matching Linux `drivers/acpi/spcr.c` (`ACPI_ACCESS_BIT_WIDTH`).
+    #[inline]
+    pub const fn mmio_reg_stride(self) -> usize {
+        match self.reg_access_size {
+            2 => 2,
+            3 => 4,
+            _ => 1,
+        }
+    }
 }
 
 /// Parses an ACPI SPCR (`"SPCR"`) table slice.
@@ -773,6 +799,8 @@ pub fn parse_spcr(bytes: &[u8]) -> Result<SpcrInfo, AcpiError> {
     }
     let interface_type = table[36];
     let address_space_id = table[40];
+    let reg_bit_width = table[41];
+    let reg_access_size = table[43];
     let raw_addr = read_u64_le(table, 44).ok_or(AcpiError::Truncated)?;
     let mmio_base = if address_space_id == 0 && raw_addr != 0 {
         Some(PhysAddr::try_new(raw_addr).ok_or(AcpiError::MalformedEntry)?)
@@ -782,6 +810,8 @@ pub fn parse_spcr(bytes: &[u8]) -> Result<SpcrInfo, AcpiError> {
     Ok(SpcrInfo {
         interface_type,
         address_space_id,
+        reg_bit_width,
+        reg_access_size,
         mmio_base,
     })
 }
@@ -1184,11 +1214,29 @@ mod tests {
         let mut spcr_body = [0u8; 44];
         spcr_body[0] = 3; // PL011
         spcr_body[4] = 0; // System Memory MMIO
+        spcr_body[5] = 32; // Register bit width
+        spcr_body[7] = 3; // 32-bit access size
         spcr_body[8..16].copy_from_slice(&0x0900_0000u64.to_le_bytes());
         let spcr_raw = finalize_sdt(b"SPCR", &spcr_body);
         let spcr = parse_spcr(&spcr_raw).unwrap();
         assert_eq!(spcr.interface_type, 3);
+        assert!(spcr.is_pl011());
+        assert_eq!(spcr.mmio_reg_stride(), 4);
         assert_eq!(spcr.mmio_base, Some(PhysAddr::new(0x0900_0000)));
+
+        // SPCR table pointing to AWS Graviton 16550 MMIO UART at 0x090a_0000
+        let mut graviton_spcr = [0u8; 44];
+        graviton_spcr[0] = 0x12; // 16550-compatible with GAS
+        graviton_spcr[4] = 0; // System Memory MMIO
+        graviton_spcr[5] = 8; // Register bit width
+        graviton_spcr[7] = 1; // 8-bit byte access size
+        graviton_spcr[8..16].copy_from_slice(&0x090A_0000u64.to_le_bytes());
+        let graviton_raw = finalize_sdt(b"SPCR", &graviton_spcr);
+        let g_spcr = parse_spcr(&graviton_raw).unwrap();
+        assert_eq!(g_spcr.interface_type, 0x12);
+        assert!(!g_spcr.is_pl011());
+        assert_eq!(g_spcr.mmio_reg_stride(), 1);
+        assert_eq!(g_spcr.mmio_base, Some(PhysAddr::new(0x090A_0000)));
 
         // FADT with ARM_BOOT_ARCH = PSCI_COMPLIANT | PSCI_USE_HVC (0b11)
         let mut fadt_body = [0u8; 100];

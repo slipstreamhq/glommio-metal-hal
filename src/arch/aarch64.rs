@@ -973,6 +973,10 @@ impl IpiSender for GicV3IpiSender {
     }
 }
 
+/// Bounded spin iteration ceiling for UART transmit-FIFO readiness so a
+/// misconfigured or disconnected serial controller can never hang boot.
+const UART_TX_SPIN_LIMIT: u32 = 100_000;
+
 /// Minimal PL011 MMIO UART driver for bare-metal `aarch64` serial output.
 #[derive(Debug, Clone, Copy)]
 pub struct Pl011Uart {
@@ -1046,7 +1050,12 @@ impl Pl011Uart {
     pub unsafe fn write_byte(&self, byte: u8) {
         // SAFETY: Volatile MMIO reads/writes to UARTFR and UARTDR.
         unsafe {
+            let mut spins = 0u32;
             while (ptr::read_volatile(self.base.add(Self::UARTFR)) & Self::FR_TXFF) != 0 {
+                spins += 1;
+                if spins >= UART_TX_SPIN_LIMIT {
+                    break;
+                }
                 core::hint::spin_loop();
             }
             ptr::write_volatile(self.base.add(Self::UARTDR), byte as u32);
@@ -1065,5 +1074,151 @@ impl fmt::Write for Pl011Uart {
             unsafe { self.write_byte(b) };
         }
         Ok(())
+    }
+}
+
+/// Minimal 16550-compatible MMIO UART driver for ARM64 platforms (such as AWS
+/// EC2 Graviton2/3/4) whose ACPI `SPCR` table exposes a memory-mapped NS16550A
+/// console rather than an ARM PL011.
+#[derive(Debug, Clone, Copy)]
+pub struct Mmio16550Uart {
+    base: usize,
+    stride: usize,
+}
+
+// SAFETY: 16550 MMIO register reads/writes are lock-free hardware accesses.
+unsafe impl Send for Mmio16550Uart {}
+// SAFETY: 16550 MMIO register reads/writes are lock-free hardware accesses.
+unsafe impl Sync for Mmio16550Uart {}
+
+impl Mmio16550Uart {
+    const REG_THR: usize = 0;
+    const REG_LSR: usize = 5;
+    const LSR_THRE: u8 = 0x20;
+
+    /// Wraps an identity-mapped 16550 MMIO physical address with `stride` byte
+    /// register spacing (`1` for 8-bit `mmio`, `2` for 16-bit `mmio16`, `4` for
+    /// 32-bit `mmio32`).
+    ///
+    /// # Safety
+    ///
+    /// `mmio_phys` must be identity-mapped as Device MMIO pointing to a
+    /// 16550-compatible UART pre-initialized by firmware.
+    #[inline]
+    pub const unsafe fn from_phys(mmio_phys: PhysAddr, stride: usize) -> Self {
+        let clamped_stride = match stride {
+            2 => 2,
+            4 => 4,
+            _ => 1,
+        };
+        Self {
+            base: mmio_phys.as_u64() as usize,
+            stride: clamped_stride,
+        }
+    }
+
+    #[inline]
+    unsafe fn read_reg(&self, reg_index: usize) -> u8 {
+        let addr = self.base + reg_index * self.stride;
+        // SAFETY: Caller guarantees `self.base` points to mapped 16550 MMIO.
+        unsafe {
+            match self.stride {
+                4 => (ptr::read_volatile(ptr::with_exposed_provenance::<u32>(addr)) & 0xFF) as u8,
+                2 => (ptr::read_volatile(ptr::with_exposed_provenance::<u16>(addr)) & 0xFF) as u8,
+                _ => ptr::read_volatile(ptr::with_exposed_provenance::<u8>(addr)),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn write_reg(&self, reg_index: usize, val: u8) {
+        let addr = self.base + reg_index * self.stride;
+        // SAFETY: Caller guarantees `self.base` points to mapped 16550 MMIO.
+        unsafe {
+            match self.stride {
+                4 => ptr::write_volatile(
+                    ptr::with_exposed_provenance_mut::<u32>(addr),
+                    u32::from(val),
+                ),
+                2 => ptr::write_volatile(
+                    ptr::with_exposed_provenance_mut::<u16>(addr),
+                    u16::from(val),
+                ),
+                _ => ptr::write_volatile(ptr::with_exposed_provenance_mut::<u8>(addr), val),
+            }
+        }
+    }
+
+    /// Writes one byte to the 16550 Transmit Holding Register (`THR`) after
+    /// waiting (bounded) for `LSR.THRE`.
+    ///
+    /// # Safety
+    ///
+    /// `self.base` must point to a mapped, firmware-initialized 16550 UART.
+    #[inline]
+    pub unsafe fn write_byte(&self, byte: u8) {
+        // SAFETY: Volatile 16550 LSR and THR MMIO register accesses.
+        unsafe {
+            let mut spins = 0u32;
+            while (self.read_reg(Self::REG_LSR) & Self::LSR_THRE) == 0 {
+                spins += 1;
+                if spins >= UART_TX_SPIN_LIMIT {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            self.write_reg(Self::REG_THR, byte);
+        }
+    }
+}
+
+impl fmt::Write for Mmio16550Uart {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            if b == b'\n' {
+                // SAFETY: `Mmio16550Uart` holds a valid mapped 16550 MMIO base.
+                unsafe { self.write_byte(b'\r') };
+            }
+            // SAFETY: `Mmio16550Uart` holds a valid mapped 16550 MMIO base.
+            unsafe { self.write_byte(b) };
+        }
+        Ok(())
+    }
+}
+
+/// Unified bare-metal `aarch64` serial console supporting both ARM PL011 / SBSA
+/// UARTs (QEMU `virt`, Ampere, Neoverse SBSA) and memory-mapped 16550 UARTs
+/// (AWS EC2 Graviton2/3/4).
+#[derive(Debug, Clone, Copy)]
+pub enum Arm64Uart {
+    /// ARM PrimeCell PL011 / SBSA Generic UART.
+    Pl011(Pl011Uart),
+    /// Memory-mapped 16550-compatible UART.
+    Mmio16550(Mmio16550Uart),
+}
+
+impl Arm64Uart {
+    /// Ensures the UART transmitter is enabled when supported (PL011 `UARTCR`).
+    /// For firmware-configured 16550 consoles this is a no-op so existing baud
+    /// and FIFO settings remain intact.
+    ///
+    /// # Safety
+    ///
+    /// The underlying UART MMIO address must be mapped as Device MMIO.
+    #[inline]
+    pub unsafe fn init_if_disabled(&self) {
+        if let Self::Pl011(u) = self {
+            // SAFETY: Caller guarantees mapped PL011 MMIO.
+            unsafe { u.init_if_disabled() };
+        }
+    }
+}
+
+impl fmt::Write for Arm64Uart {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        match self {
+            Self::Pl011(u) => u.write_str(s),
+            Self::Mmio16550(u) => u.write_str(s),
+        }
     }
 }
