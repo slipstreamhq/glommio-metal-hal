@@ -695,6 +695,22 @@ pub unsafe fn outw(port: u16, val: u16) {
     }
 }
 
+/// Reads a 32-bit doubleword from x86 I/O port `port` (`IN EAX, DX`).
+///
+/// # Safety
+///
+/// Must execute at CPL 0 (or with I/O port permission) and target a valid
+/// hardware port.
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let val: u32;
+    // SAFETY: Caller guarantees privilege and valid hardware I/O port.
+    unsafe {
+        asm!("in eax, dx", out("eax") val, in("dx") port, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
 /// Writes a 32-bit doubleword to x86 I/O port `port` (`OUT DX, EAX`).
 ///
 /// # Safety
