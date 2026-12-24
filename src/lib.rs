@@ -123,6 +123,29 @@ impl<'a, B: AsRef<[u64]> + AsMut<[u64]>> DirectMapFrameProvider<'a, B> {
     ///
     /// Mirrors `shardheap::os::map_aligned(size, align)` on bare metal.
     pub fn map_aligned_zeroed(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
+        self.map_aligned_zeroed_inner(size, align, None, true)
+    }
+
+    /// Allocates `size` zeroed bytes aligned to `align`, searching physical
+    /// frames in `numa_node` first and falling back to other NUMA domains when
+    /// `fallback` is `true`.
+    pub fn map_aligned_zeroed_in_numa(
+        &mut self,
+        size: usize,
+        align: usize,
+        numa_node: u16,
+        fallback: bool,
+    ) -> Option<NonNull<u8>> {
+        self.map_aligned_zeroed_inner(size, align, Some(numa_node), fallback)
+    }
+
+    fn map_aligned_zeroed_inner(
+        &mut self,
+        size: usize,
+        align: usize,
+        numa_node: Option<u16>,
+        fallback: bool,
+    ) -> Option<NonNull<u8>> {
         if size == 0
             || !size.is_multiple_of(PAGE_SIZE_4K as usize)
             || !align.is_power_of_two()
@@ -132,7 +155,12 @@ impl<'a, B: AsRef<[u64]> + AsMut<[u64]>> DirectMapFrameProvider<'a, B> {
         }
         let pages = size / (PAGE_SIZE_4K as usize);
         let align_frames = align / (PAGE_SIZE_4K as usize);
-        let phys = self.frames.alloc_contiguous(pages, align_frames)?;
+        let phys = match numa_node {
+            Some(node) => self
+                .frames
+                .alloc_contiguous_in_numa(pages, align_frames, node, fallback)?,
+            None => self.frames.alloc_contiguous(pages, align_frames)?,
+        };
         let Some(virt) = self.direct_map.phys_to_virt(phys) else {
             let _ = self.frames.dealloc_contiguous(phys, pages);
             return None;
@@ -141,7 +169,7 @@ impl<'a, B: AsRef<[u64]> + AsMut<[u64]>> DirectMapFrameProvider<'a, B> {
         let non_null = NonNull::new(ptr)?;
         // SAFETY: `DirectMapFrameProvider::new` guarantees all usable physical
         // frames are mapped writable at `direct_map.phys_to_virt(phys)`, and
-        // `frames.alloc_contiguous` returned `pages` exclusively owned frames.
+        // `frames.alloc_contiguous*` returned `pages` exclusively owned frames.
         unsafe {
             ptr::write_bytes(non_null.as_ptr(), 0, size);
         }

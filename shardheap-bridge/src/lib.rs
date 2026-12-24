@@ -181,13 +181,23 @@ fn read_hardware_ticks() -> u64 {
 }
 
 unsafe fn backend_map_aligned(size: usize, align: usize) -> Option<NonNull<u8>> {
+    let block = current_per_cpu_block();
+    let numa_node = if block.is_null() {
+        None
+    } else {
+        // SAFETY: `current_per_cpu_block` returns a valid pinned `PerCpuBlock` for this core.
+        Some(unsafe { (*block).numa_node() })
+    };
     FRAME_POOL.with(|slot| {
         let state = slot.as_mut()?;
         // SAFETY: `install` / `install_with_hooks` guarantees all usable frames
         // in `state.frames` are mapped writable at `state.direct_map`.
         let mut provider =
             unsafe { DirectMapFrameProvider::new(&mut state.frames, state.direct_map) };
-        provider.map_aligned_zeroed(size, align)
+        match numa_node {
+            Some(node) => provider.map_aligned_zeroed_in_numa(size, align, node, true),
+            None => provider.map_aligned_zeroed(size, align),
+        }
     })
 }
 
