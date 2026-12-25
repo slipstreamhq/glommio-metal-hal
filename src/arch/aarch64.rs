@@ -962,6 +962,7 @@ pub struct GicV3Its {
     cmdq_entries: usize,
     cmdq_write_idx: usize,
     rd_target: u64,
+    itt_pool_base: PhysAddr,
     mapped_devices: [(u32, PhysAddr); MAX_ITS_DEVICES],
     mapped_device_count: usize,
 }
@@ -1111,12 +1112,27 @@ impl GicV3Its {
             }
         };
 
+        // Pre-allocate `MAX_ITS_DEVICES` (16 x 4 KiB = 64 KiB) zeroed ITT pages
+        // at boot so PCIe MSI-X probing can map devices without touching the
+        // global frame allocator lock.
+        let itt_pool_base = frames.alloc_contiguous(MAX_ITS_DEVICES, 1)?;
+        // SAFETY: Exclusively owned identity-mapped ITT pool pages.
+        unsafe {
+            ptr::write_bytes(
+                ptr::with_exposed_provenance_mut::<u8>(itt_pool_base.as_u64() as usize),
+                0,
+                MAX_ITS_DEVICES * PAGE_SIZE_4K as usize,
+            );
+            asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+
         let mut drv = Self {
             its_base,
             cmdq_phys,
             cmdq_entries: (16 * PAGE_SIZE_4K as usize) / 32,
             cmdq_write_idx: 0,
             rd_target,
+            itt_pool_base,
             mapped_devices: [(0, PhysAddr::new(0)); MAX_ITS_DEVICES],
             mapped_device_count: 0,
         };
@@ -1136,16 +1152,17 @@ impl GicV3Its {
     /// Maps PCIe MSI-X `(device_id, event_id)` to LPI `GIC_LPI_BASE + slot`,
     /// returning `(msix_address, msix_data)` to program into the PCIe MSI-X table.
     ///
+    /// Uses pre-allocated ITT pages carved during [`Self::init`], so it can be
+    /// called safely while holding any outer frame-allocator lock.
+    ///
     /// # Safety
     ///
-    /// `self` must be an initialized [`GicV3Its`] and `frames` must supply
-    /// identity-mapped RAM for per-device ITT allocation.
-    pub unsafe fn map_msix_slot<B: AsRef<[u64]> + AsMut<[u64]>>(
+    /// `self` must be an initialized [`GicV3Its`] with mapped ITS MMIO.
+    pub unsafe fn map_msix_slot(
         &mut self,
         device_id: u32,
         event_id: u32,
         slot: u8,
-        frames: &mut PhysFrameAllocator<B>,
     ) -> Option<(u64, u32)> {
         let lpi_intid = GIC_LPI_BASE.checked_add(u32::from(slot))?;
         let already_mapped = self.mapped_devices[..self.mapped_device_count]
@@ -1155,15 +1172,11 @@ impl GicV3Its {
             if self.mapped_device_count >= MAX_ITS_DEVICES {
                 return None;
             }
-            let itt_phys = frames.alloc_contiguous(1, 1)?;
-            // SAFETY: Exclusively owned zeroed 4 KiB ITT page.
-            unsafe {
-                ptr::write_bytes(
-                    ptr::with_exposed_provenance_mut::<u8>(itt_phys.as_u64() as usize),
-                    0,
-                    PAGE_SIZE_4K as usize,
-                );
-            }
+            let itt_phys = PhysAddr::new(
+                self.itt_pool_base
+                    .as_u64()
+                    .saturating_add((self.mapped_device_count as u64) * PAGE_SIZE_4K),
+            );
             self.mapped_devices[self.mapped_device_count] = (device_id, itt_phys);
             self.mapped_device_count += 1;
             // SAFETY: ITS command queue is initialized; size_bits = 5 -> 64 EventIDs.
