@@ -779,6 +779,17 @@ pub unsafe fn qemu_debug_exit(code: u32) -> ! {
     }
 }
 
+/// Reads the current `RBP` frame pointer register for crash-dump backtraces.
+#[inline(always)]
+pub fn read_rbp() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `rbp` has no memory or side effects.
+    unsafe {
+        asm!("mov {}, rbp", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
 /// Zero-allocation 16550 UART driver (typically COM1 at `0x3F8`) for early
 /// bare-metal boot logging and panic output.
 #[derive(Debug, Clone, Copy)]
@@ -809,6 +820,25 @@ impl Serial16550 {
             outb(p + 3, 0x03); // 8 bits, no parity, 1 stop bit
             outb(p + 2, 0xC7); // Enable FIFO, clear, 14-byte threshold
             outb(p + 4, 0x0B); // IRQs enabled, RTS/DSR set
+        }
+    }
+
+    /// Writes one byte if the transmit holding register is immediately ready
+    /// (`LSR.THRE == 1`), returning `false` without spinning when the FIFO is full.
+    ///
+    /// # Safety
+    ///
+    /// Must execute at CPL 0 after [`Self::init`].
+    #[inline]
+    pub unsafe fn try_write_byte(&self, byte: u8) -> bool {
+        let p = self.base_port;
+        // SAFETY: Reading LSR (`p + 5`) and optionally writing THR (`p`).
+        unsafe {
+            if (inb(p + 5) & 0x20) == 0 {
+                return false;
+            }
+            outb(p, byte);
+            true
         }
     }
 

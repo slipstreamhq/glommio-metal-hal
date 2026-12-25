@@ -10,6 +10,7 @@ use crate::{
     acpi::{GicRedistributorRange, pack_mpidr_u32, unpack_mpidr_u32},
     addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr},
     frame_alloc::PhysFrameAllocator,
+    gic_its::{GIC_LPI_BASE, ItsCommand, msix_translater_addr},
     ipi::IpiSender,
     paging_aarch64::AARCH64_MAIR_VALUE,
     tsc::{TickSource, TscCalibration},
@@ -30,6 +31,17 @@ pub const VIRTUAL_TIMER_PPI: u32 = 27;
 
 /// GIC Software Generated Interrupt (SGI `0..=15`) used for cross-core Dekker wake IPIs.
 pub const WAKE_SGI_ID: u8 = 0;
+
+/// Reads the current AArch64 frame pointer register (`X29`) for crash-dump backtraces.
+#[inline(always)]
+pub fn read_fp_x29() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `x29` has no memory or side effects.
+    unsafe {
+        asm!("mov {}, x29", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
 
 /// Reads the virtual counter (`CNTVCT_EL0`).
 #[inline(always)]
@@ -938,6 +950,276 @@ impl GicV3 {
     }
 }
 
+/// Maximum distinct PCIe DeviceIDs tracked by [`GicV3Its`] (one 4 KiB ITT each).
+pub const MAX_ITS_DEVICES: usize = 16;
+
+/// ARM GICv3 Interrupt Translation Service (ITS) controller enabling native
+/// hardware PCIe MSI-X LPI delivery on AWS Graviton2/3/4 and QEMU `virt,its=on`.
+#[derive(Debug)]
+pub struct GicV3Its {
+    its_base: PhysAddr,
+    cmdq_phys: PhysAddr,
+    cmdq_entries: usize,
+    cmdq_write_idx: usize,
+    rd_target: u64,
+    mapped_devices: [(u32, PhysAddr); MAX_ITS_DEVICES],
+    mapped_device_count: usize,
+}
+
+impl GicV3Its {
+    const GITS_CTLR: usize = 0x0000;
+    const GITS_TYPER: usize = 0x0008;
+    const GITS_CBASER: usize = 0x0080;
+    const GITS_CWRITER: usize = 0x0088;
+    const GITS_CREADR: usize = 0x0090;
+    const GITS_BASER_BASE: usize = 0x0100;
+    const GICR_CTLR: usize = 0x0000;
+    const GICR_TYPER: usize = 0x0008;
+    const GICR_PROPBASER: usize = 0x0070;
+    const GICR_PENDBASER: usize = 0x0078;
+
+    const CMD_SYNC_SPINS: u32 = 1_000_000;
+
+    /// Initializes the GICv3 ITS at `its_base` and enables LPI delivery on the
+    /// redistributor at `rd_phys`, carving 64 KiB-aligned Command Queue, Device
+    /// Table, Collection Table (if needed), LPI Property Table, and LPI Pending
+    /// Table pages from `frames`.
+    ///
+    /// Returns `None` if memory allocation fails or the ITS does not acknowledge
+    /// initialization.
+    ///
+    /// # Safety
+    ///
+    /// Both `its_base` and `rd_phys` must be identity-mapped `Device-nGnRnE` MMIO
+    /// and every page allocated from `frames` must be identity-mapped Normal
+    /// Inner-Shareable RAM.
+    pub unsafe fn init<B: AsRef<[u64]> + AsMut<[u64]>>(
+        its_base: PhysAddr,
+        rd_phys: PhysAddr,
+        frames: &mut PhysFrameAllocator<B>,
+    ) -> Option<Self> {
+        let its = ptr::with_exposed_provenance_mut::<u8>(its_base.as_u64() as usize);
+        // SAFETY: Valid GICv3 ITS MMIO accesses.
+        let typer = unsafe { ptr::read_volatile(its.wrapping_add(Self::GITS_TYPER).cast::<u64>()) };
+        let pta_mode = (typer & (1 << 19)) != 0;
+
+        // Disable ITS while configuring tables.
+        // SAFETY: Valid GITS_CTLR MMIO write.
+        unsafe {
+            let ctlr = ptr::read_volatile(its.wrapping_add(Self::GITS_CTLR).cast::<u32>());
+            ptr::write_volatile(its.wrapping_add(Self::GITS_CTLR).cast::<u32>(), ctlr & !1);
+        }
+
+        // Allocate 64 KiB aligned Device/Collection tables for each non-zero GITS_BASERn.
+        for idx in 0..8usize {
+            let baser_ptr = its.wrapping_add(Self::GITS_BASER_BASE + idx * 8).cast::<u64>();
+            // SAFETY: Valid GITS_BASERn read.
+            let baser = unsafe { ptr::read_volatile(baser_ptr) };
+            let tbl_type = (baser >> 56) & 0x7;
+            if tbl_type == 0x1 || tbl_type == 0x4 {
+                // 0x1 = Devices, 0x4 = Interrupt Collections; allocate 64 KiB (16 pages) aligned to 64 KiB.
+                let phys = frames.alloc_contiguous(16, 16)?;
+                // SAFETY: Allocated RAM pages are exclusively owned and identity-mapped.
+                unsafe {
+                    ptr::write_bytes(
+                        ptr::with_exposed_provenance_mut::<u8>(phys.as_u64() as usize),
+                        0,
+                        16 * PAGE_SIZE_4K as usize,
+                    );
+                }
+                // Valid (bit 63), Inner Write-Back (0b111 << 59), Inner Shareable (0b01 << 10),
+                // PageSize = 64 KiB (0b10 << 8), Size = 0 (1 page of 64 KiB).
+                let val = (1u64 << 63)
+                    | (0b111u64 << 59)
+                    | (phys.as_u64() & 0x0000_FFFF_FFFF_F000)
+                    | (0b01u64 << 10)
+                    | (0b10u64 << 8);
+                // SAFETY: Valid GITS_BASERn write.
+                unsafe { ptr::write_volatile(baser_ptr, val) };
+            }
+        }
+
+        // Allocate 64 KiB aligned Command Queue (2048 x 32-byte commands).
+        let cmdq_phys = frames.alloc_contiguous(16, 16)?;
+        // SAFETY: Exclusively owned identity-mapped command queue memory.
+        unsafe {
+            ptr::write_bytes(
+                ptr::with_exposed_provenance_mut::<u8>(cmdq_phys.as_u64() as usize),
+                0,
+                16 * PAGE_SIZE_4K as usize,
+            );
+        }
+        // Valid (bit 63), Inner Write-Back (0b111 << 59), Inner Shareable (0b01 << 10),
+        // Size = 15 ((15 + 1) * 4 KiB = 64 KiB).
+        let cbaser = (1u64 << 63)
+            | (0b111u64 << 59)
+            | (cmdq_phys.as_u64() & 0x0000_FFFF_FFFF_F000)
+            | (0b01u64 << 10)
+            | 15u64;
+        // SAFETY: Programming GITS_CBASER, GITS_CWRITER, and enabling GITS_CTLR.
+        unsafe {
+            ptr::write_volatile(its.wrapping_add(Self::GITS_CBASER).cast::<u64>(), cbaser);
+            ptr::write_volatile(its.wrapping_add(Self::GITS_CWRITER).cast::<u64>(), 0);
+            asm!("dsb sy", options(nostack, preserves_flags));
+            ptr::write_volatile(its.wrapping_add(Self::GITS_CTLR).cast::<u32>(), 1);
+        }
+
+        // Configure Redistributor LPI Property (64 KiB) + Pending (64 KiB) tables.
+        let prop_phys = frames.alloc_contiguous(16, 16)?;
+        let pend_phys = frames.alloc_contiguous(16, 16)?;
+        // SAFETY: Exclusively owned LPI tables; enable all LPIs with priority 0x80 (0x81).
+        unsafe {
+            ptr::write_bytes(
+                ptr::with_exposed_provenance_mut::<u8>(prop_phys.as_u64() as usize),
+                0x81,
+                16 * PAGE_SIZE_4K as usize,
+            );
+            ptr::write_bytes(
+                ptr::with_exposed_provenance_mut::<u8>(pend_phys.as_u64() as usize),
+                0,
+                16 * PAGE_SIZE_4K as usize,
+            );
+            asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+
+        let rd = ptr::with_exposed_provenance_mut::<u8>(rd_phys.as_u64() as usize);
+        // SAFETY: Valid GICR_TYPER / GICR_PROPBASER / GICR_PENDBASER / GICR_CTLR MMIO.
+        let rd_target = unsafe {
+            let rd_typer = ptr::read_volatile(rd.wrapping_add(Self::GICR_TYPER).cast::<u64>());
+            let proc_num = (rd_typer >> 8) & 0xFFFF;
+
+            // IDbits = 15 (supports up to 65536 INTIDs, covering LPIs 8192..65535),
+            // Inner Shareable (0b01 << 10), Inner Write-Back (0b111 << 7).
+            let propbaser = (prop_phys.as_u64() & 0x000F_FFFF_FFFF_F000)
+                | (0b01u64 << 10)
+                | (0b111u64 << 7)
+                | 15u64;
+            let pendbaser = (1u64 << 62) // PTZ = 1 (pending table zeroed)
+                | (pend_phys.as_u64() & 0x000F_FFFF_FFFF_0000)
+                | (0b01u64 << 10)
+                | (0b111u64 << 7);
+            ptr::write_volatile(rd.wrapping_add(Self::GICR_PROPBASER).cast::<u64>(), propbaser);
+            ptr::write_volatile(rd.wrapping_add(Self::GICR_PENDBASER).cast::<u64>(), pendbaser);
+            let rctl = ptr::read_volatile(rd.wrapping_add(Self::GICR_CTLR).cast::<u32>());
+            ptr::write_volatile(rd.wrapping_add(Self::GICR_CTLR).cast::<u32>(), rctl | 1);
+            asm!("dsb sy", options(nostack, preserves_flags));
+
+            if pta_mode {
+                rd_phys.as_u64()
+            } else {
+                proc_num << 16
+            }
+        };
+
+        let mut drv = Self {
+            its_base,
+            cmdq_phys,
+            cmdq_entries: (16 * PAGE_SIZE_4K as usize) / 32,
+            cmdq_write_idx: 0,
+            rd_target,
+            mapped_devices: [(0, PhysAddr::new(0)); MAX_ITS_DEVICES],
+            mapped_device_count: 0,
+        };
+
+        // Map Collection 0 to this redistributor and invalidate LPI caches.
+        // SAFETY: ITS command queue is active and mapped.
+        unsafe {
+            drv.submit_and_sync(&[
+                ItsCommand::mapc(0, rd_target, true),
+                ItsCommand::invall(0),
+                ItsCommand::sync(rd_target),
+            ]);
+        }
+        Some(drv)
+    }
+
+    /// Maps PCIe MSI-X `(device_id, event_id)` to LPI `GIC_LPI_BASE + slot`,
+    /// returning `(msix_address, msix_data)` to program into the PCIe MSI-X table.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized [`GicV3Its`] and `frames` must supply
+    /// identity-mapped RAM for per-device ITT allocation.
+    pub unsafe fn map_msix_slot<B: AsRef<[u64]> + AsMut<[u64]>>(
+        &mut self,
+        device_id: u32,
+        event_id: u32,
+        slot: u8,
+        frames: &mut PhysFrameAllocator<B>,
+    ) -> Option<(u64, u32)> {
+        let lpi_intid = GIC_LPI_BASE.checked_add(u32::from(slot))?;
+        let already_mapped = self.mapped_devices[..self.mapped_device_count]
+            .iter()
+            .any(|&(id, _)| id == device_id);
+        if !already_mapped {
+            if self.mapped_device_count >= MAX_ITS_DEVICES {
+                return None;
+            }
+            let itt_phys = frames.alloc_contiguous(1, 1)?;
+            // SAFETY: Exclusively owned zeroed 4 KiB ITT page.
+            unsafe {
+                ptr::write_bytes(
+                    ptr::with_exposed_provenance_mut::<u8>(itt_phys.as_u64() as usize),
+                    0,
+                    PAGE_SIZE_4K as usize,
+                );
+            }
+            self.mapped_devices[self.mapped_device_count] = (device_id, itt_phys);
+            self.mapped_device_count += 1;
+            // SAFETY: ITS command queue is initialized; size_bits = 5 -> 64 EventIDs.
+            unsafe {
+                self.submit_and_sync(&[ItsCommand::mapd(device_id, itt_phys, 5, true)]);
+            }
+        }
+        // SAFETY: Device is mapped via MAPD; route (device_id, event_id) -> lpi_intid.
+        unsafe {
+            self.submit_and_sync(&[
+                ItsCommand::mapti(device_id, event_id, lpi_intid, 0),
+                ItsCommand::inv(device_id, event_id),
+                ItsCommand::sync(self.rd_target),
+            ]);
+        }
+        Some((msix_translater_addr(self.its_base), event_id))
+    }
+
+    /// Physical address of `GITS_TRANSLATER` for MSI-X programming.
+    #[inline]
+    #[must_use]
+    pub const fn translater_addr(&self) -> u64 {
+        msix_translater_addr(self.its_base)
+    }
+
+    unsafe fn submit_and_sync(&mut self, cmds: &[ItsCommand]) {
+        let qbase = ptr::with_exposed_provenance_mut::<ItsCommand>(self.cmdq_phys.as_u64() as usize);
+        for cmd in cmds {
+            // SAFETY: `cmdq_write_idx < cmdq_entries` within mapped 64 KiB command queue.
+            unsafe {
+                ptr::write_volatile(qbase.add(self.cmdq_write_idx), *cmd);
+            }
+            self.cmdq_write_idx = (self.cmdq_write_idx + 1) % self.cmdq_entries;
+        }
+        let byte_offset = (self.cmdq_write_idx * 32) as u64;
+        let its = ptr::with_exposed_provenance_mut::<u8>(self.its_base.as_u64() as usize);
+        // SAFETY: Barrier before writing GITS_CWRITER and polling GITS_CREADR.
+        unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+            ptr::write_volatile(
+                its.wrapping_add(Self::GITS_CWRITER).cast::<u64>(),
+                byte_offset,
+            );
+            for _ in 0..Self::CMD_SYNC_SPINS {
+                let creadr =
+                    ptr::read_volatile(its.wrapping_add(Self::GITS_CREADR).cast::<u64>())
+                        & !0x1Fu64;
+                if creadr == byte_offset {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// [`IpiSender`] implementation backed by ARM GICv3 `ICC_SGI1R_EL1` Software
 /// Generated Interrupts.
 ///
@@ -1038,6 +1320,24 @@ impl Pl011Uart {
                     Self::CR_UARTEN | Self::CR_TXE | Self::CR_RXE,
                 );
             }
+        }
+    }
+
+    /// Non-blocking single-byte transmit: returns `false` immediately when the
+    /// PL011 TX FIFO is full (`UARTFR.TXFF == 1`).
+    ///
+    /// # Safety
+    ///
+    /// `self.base` must point to an initialized PL011 UART.
+    #[inline]
+    pub unsafe fn try_write_byte(&self, byte: u8) -> bool {
+        // SAFETY: Volatile MMIO read/write to UARTFR and UARTDR.
+        unsafe {
+            if (ptr::read_volatile(self.base.add(Self::UARTFR)) & Self::FR_TXFF) != 0 {
+                return false;
+            }
+            ptr::write_volatile(self.base.add(Self::UARTDR), byte as u32);
+            true
         }
     }
 
@@ -1149,6 +1449,24 @@ impl Mmio16550Uart {
         }
     }
 
+    /// Non-blocking single-byte transmit: returns `false` immediately when
+    /// `LSR.THRE == 0`.
+    ///
+    /// # Safety
+    ///
+    /// `self.base` must point to a mapped, firmware-initialized 16550 UART.
+    #[inline]
+    pub unsafe fn try_write_byte(&self, byte: u8) -> bool {
+        // SAFETY: Volatile 16550 LSR and THR MMIO register accesses.
+        unsafe {
+            if (self.read_reg(Self::REG_LSR) & Self::LSR_THRE) == 0 {
+                return false;
+            }
+            self.write_reg(Self::REG_THR, byte);
+            true
+        }
+    }
+
     /// Writes one byte to the 16550 Transmit Holding Register (`THR`) after
     /// waiting (bounded) for `LSR.THRE`.
     ///
@@ -1198,6 +1516,21 @@ pub enum Arm64Uart {
 }
 
 impl Arm64Uart {
+    /// Non-blocking single-byte transmit returning `false` when the UART TX FIFO is full.
+    ///
+    /// # Safety
+    ///
+    /// The underlying UART MMIO address must be mapped as Device MMIO.
+    #[inline]
+    pub unsafe fn try_write_byte(&self, byte: u8) -> bool {
+        match self {
+            // SAFETY: Caller guarantees mapped UART MMIO.
+            Self::Pl011(u) => unsafe { u.try_write_byte(byte) },
+            // SAFETY: Caller guarantees mapped UART MMIO.
+            Self::Mmio16550(u) => unsafe { u.try_write_byte(byte) },
+        }
+    }
+
     /// Ensures the UART transmitter is enabled when supported (PL011 `UARTCR`).
     /// For firmware-configured 16550 consoles this is a no-op so existing baud
     /// and FIFO settings remain intact.

@@ -21,6 +21,16 @@ pub const MAX_ISO_ENTRIES: usize = 32;
 /// in [`MadtInfo`] / [`CpuTopology`].
 pub const MAX_GICR_RANGES: usize = 16;
 
+/// Maximum number of ARM64 GIC Interrupt Translation Service (ITS) controllers
+/// recorded inline in [`MadtInfo`] / [`CpuTopology`].
+pub const MAX_GIC_ITS: usize = 8;
+
+/// Maximum number of ACPI WDAT instruction entries parsed inline.
+pub const MAX_WDAT_ENTRIES: usize = 64;
+
+/// Maximum number of ARM SBSA Generic Watchdog blocks parsed from ACPI GTDT.
+pub const MAX_SBSA_WATCHDOGS: usize = 4;
+
 /// Packs an ARM64 64-bit `MPIDR_EL1` affinity value (`Aff3[39:32]`,
 /// `Aff2[23:16]`, `Aff1[15:8]`, `Aff0[7:0]`) losslessly into the 32-bit
 /// `GICR_TYPER.Affinity_Value` / `apic_id` representation.
@@ -251,6 +261,15 @@ pub struct GicRedistributorRange {
     pub len: u32,
 }
 
+/// ARM64 GICv3/v4 Interrupt Translation Service (ITS) descriptor from MADT Type 15 (`0x0F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GicItsInfo {
+    /// Hardware ITS identifier.
+    pub its_id: u32,
+    /// Physical MMIO base address of the ITS frame (`GITS_CTLR` at `+0x0000`).
+    pub base_addr: PhysAddr,
+}
+
 /// IO-APIC descriptor from the MADT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IoApicInfo {
@@ -295,6 +314,8 @@ pub struct MadtInfo {
     iso_count: usize,
     gicr_ranges: [GicRedistributorRange; MAX_GICR_RANGES],
     gicr_range_count: usize,
+    gic_its: [GicItsInfo; MAX_GIC_ITS],
+    gic_its_count: usize,
 }
 
 impl MadtInfo {
@@ -316,6 +337,11 @@ impl MadtInfo {
     /// All ARM64 GIC Redistributor discovery ranges listed in the MADT.
     pub fn gicr_ranges(&self) -> &[GicRedistributorRange] {
         &self.gicr_ranges[..self.gicr_range_count]
+    }
+
+    /// All ARM64 GICv3/v4 ITS controllers listed in MADT Type 15 (`0x0F`).
+    pub fn gic_its(&self) -> &[GicItsInfo] {
+        &self.gic_its[..self.gic_its_count]
     }
 }
 
@@ -344,6 +370,8 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, AcpiError> {
         iso_count: 0,
         gicr_ranges: [GicRedistributorRange::default(); MAX_GICR_RANGES],
         gicr_range_count: 0,
+        gic_its: [GicItsInfo::default(); MAX_GIC_ITS],
+        gic_its_count: 0,
     };
 
     let mut off = 44usize;
@@ -480,6 +508,18 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, AcpiError> {
                         len,
                     };
                     info.gicr_range_count += 1;
+                }
+            }
+            // ARM64 GIC Interrupt Translation Service (ITS, ACPI 6.5 Table 5.42)
+            15 if rec.len() >= 20 => {
+                let its_id = read_u32_le(rec, 4).ok_or(AcpiError::MalformedEntry)?;
+                let base_raw = read_u64_le(rec, 8).ok_or(AcpiError::MalformedEntry)?;
+                if base_raw != 0 && info.gic_its_count < MAX_GIC_ITS {
+                    info.gic_its[info.gic_its_count] = GicItsInfo {
+                        its_id,
+                        base_addr: PhysAddr::try_new(base_raw).ok_or(AcpiError::MalformedEntry)?,
+                    };
+                    info.gic_its_count += 1;
                 }
             }
             _ => {}
@@ -1049,6 +1089,198 @@ pub fn parse_fadt_arm(bytes: &[u8]) -> Result<FadtArmInfo, AcpiError> {
     })
 }
 
+/// Generic Address Structure (GAS) used in ACPI WDAT action entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WdatGas {
+    /// Address space ID (`0` = System Memory MMIO, `1` = System I/O Port).
+    pub address_space_id: u8,
+    /// Register bit width.
+    pub bit_width: u8,
+    /// Register bit offset.
+    pub bit_offset: u8,
+    /// Access size (`1` = byte, `2` = word, `3` = dword, `4` = qword).
+    pub access_size: u8,
+    /// 64-bit physical MMIO address or I/O port address.
+    pub address: u64,
+}
+
+/// Single instruction entry inside an ACPI Hardware Watchdog Action Table (`"WDAT"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WdatEntry {
+    /// Watchdog action ID (`0x01` = Reset, `0x06` = SetCountdown, `0x09` = SetRunning, `0x0B` = SetStopped, etc.).
+    pub action: u8,
+    /// Instruction opcode (`0x00` = ReadValue, `0x01` = ReadCountdown, `0x02` = WriteValue, `0x03` = WriteCountdown, bit 7 = PreserveRegister).
+    pub instruction: u8,
+    /// Target hardware register GAS.
+    pub register: WdatGas,
+    /// Immediate operand value.
+    pub value: u32,
+    /// Bitmask applied during read/write operations.
+    pub mask: u32,
+}
+
+/// Parsed ACPI Hardware Watchdog Action Table (`"WDAT"`).
+#[derive(Debug, Clone)]
+pub struct WdatInfo {
+    /// Watchdog timer tick period in milliseconds.
+    pub timer_period_ms: u32,
+    /// Maximum countdown value in timer periods.
+    pub max_count: u32,
+    /// Minimum countdown value in timer periods.
+    pub min_count: u32,
+    /// WDAT capability flags (`bit 0` = enabled, `bit 7` = stopped in sleep).
+    pub flags: u8,
+    entries: [WdatEntry; MAX_WDAT_ENTRIES],
+    entry_count: usize,
+}
+
+impl WdatInfo {
+    /// All parsed WDAT instruction entries.
+    #[inline]
+    pub fn entries(&self) -> &[WdatEntry] {
+        &self.entries[..self.entry_count]
+    }
+}
+
+/// Parses an ACPI Hardware Watchdog Action Table (`"WDAT"`).
+pub fn parse_wdat(bytes: &[u8]) -> Result<WdatInfo, AcpiError> {
+    let (hdr, table) = parse_sdt_header(bytes)?;
+    if &hdr.signature != b"WDAT" {
+        return Err(AcpiError::BadSignature);
+    }
+    if table.len() < 72 {
+        return Err(AcpiError::InvalidLength);
+    }
+    let timer_period_ms = read_u32_le(table, 52).ok_or(AcpiError::Truncated)?;
+    let max_count = read_u32_le(table, 56).ok_or(AcpiError::Truncated)?;
+    let min_count = read_u32_le(table, 60).ok_or(AcpiError::Truncated)?;
+    let flags = table[64];
+    let num_entries = read_u32_le(table, 68).ok_or(AcpiError::Truncated)? as usize;
+
+    let mut entries = [WdatEntry::default(); MAX_WDAT_ENTRIES];
+    let mut entry_count = 0usize;
+    let mut off = 72usize;
+    for _ in 0..num_entries {
+        if off + 32 > table.len() {
+            return Err(AcpiError::Truncated);
+        }
+        if entry_count < MAX_WDAT_ENTRIES {
+            let e = &table[off..off + 32];
+            entries[entry_count] = WdatEntry {
+                action: e[0],
+                instruction: e[1],
+                register: WdatGas {
+                    address_space_id: e[4],
+                    bit_width: e[5],
+                    bit_offset: e[6],
+                    access_size: e[7],
+                    address: read_u64_le(e, 8).ok_or(AcpiError::Truncated)?,
+                },
+                value: read_u32_le(e, 16).ok_or(AcpiError::Truncated)?,
+                mask: read_u32_le(e, 20).ok_or(AcpiError::Truncated)?,
+            };
+            entry_count += 1;
+        }
+        off += 32;
+    }
+
+    Ok(WdatInfo {
+        timer_period_ms,
+        max_count,
+        min_count,
+        flags,
+        entries,
+        entry_count,
+    })
+}
+
+/// ARM SBSA Generic Watchdog descriptor parsed from ACPI GTDT (`"GTDT"`, platform timer type `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SbsaWatchdogInfo {
+    /// Physical base address of the SBSA Watchdog Refresh Frame (`WRR` at `+0x000`).
+    pub refresh_frame: PhysAddr,
+    /// Physical base address of the SBSA Watchdog Control Frame (`WCS`/`WOR`/`WCV`).
+    pub control_frame: PhysAddr,
+    /// Watchdog interrupt GSIV.
+    pub gsiv: u32,
+    /// SBSA watchdog flags (`bit 0` = edge-triggered, `bit 1` = active-low, `bit 2` = secure).
+    pub flags: u32,
+}
+
+/// Parsed ARM64 ACPI Generic Timer Description Table (`"GTDT"`).
+#[derive(Debug, Clone)]
+pub struct GtdtInfo {
+    /// EL1 Virtual Timer GSIV (normally PPI 27).
+    pub virtual_timer_gsiv: u32,
+    watchdogs: [SbsaWatchdogInfo; MAX_SBSA_WATCHDOGS],
+    watchdog_count: usize,
+}
+
+impl GtdtInfo {
+    /// All ARM SBSA Generic Watchdogs discovered in the GTDT platform timer list.
+    #[inline]
+    pub fn sbsa_watchdogs(&self) -> &[SbsaWatchdogInfo] {
+        &self.watchdogs[..self.watchdog_count]
+    }
+}
+
+/// Parses an ARM64 ACPI Generic Timer Description Table (`"GTDT"`), extracting
+/// EL1 virtual timer GSIV and ARM SBSA Generic Watchdog descriptors (Type 1).
+pub fn parse_gtdt(bytes: &[u8]) -> Result<GtdtInfo, AcpiError> {
+    let (hdr, table) = parse_sdt_header(bytes)?;
+    if &hdr.signature != b"GTDT" {
+        return Err(AcpiError::BadSignature);
+    }
+    if table.len() < 96 {
+        return Err(AcpiError::InvalidLength);
+    }
+    let virtual_timer_gsiv = read_u32_le(table, 64).ok_or(AcpiError::Truncated)?;
+    let timer_count = read_u32_le(table, 88).ok_or(AcpiError::Truncated)? as usize;
+    let timer_offset = read_u32_le(table, 92).ok_or(AcpiError::Truncated)? as usize;
+
+    let mut watchdogs = [SbsaWatchdogInfo::default(); MAX_SBSA_WATCHDOGS];
+    let mut watchdog_count = 0usize;
+
+    if timer_count > 0 && timer_offset >= 96 && timer_offset < table.len() {
+        let mut off = timer_offset;
+        for _ in 0..timer_count {
+            if off + 3 > table.len() {
+                return Err(AcpiError::MalformedEntry);
+            }
+            let ptype = table[off];
+            let plen = read_u16_le(table, off + 1).ok_or(AcpiError::MalformedEntry)? as usize;
+            if plen < 3 || off + plen > table.len() {
+                return Err(AcpiError::MalformedEntry);
+            }
+            if ptype == 1 && plen >= 28 && watchdog_count < MAX_SBSA_WATCHDOGS {
+                let rec = &table[off..off + plen];
+                let refresh_raw = read_u64_le(rec, 4).ok_or(AcpiError::MalformedEntry)?;
+                let control_raw = read_u64_le(rec, 12).ok_or(AcpiError::MalformedEntry)?;
+                let gsiv = read_u32_le(rec, 20).ok_or(AcpiError::MalformedEntry)?;
+                let flags = read_u32_le(rec, 24).ok_or(AcpiError::MalformedEntry)?;
+                if let (Some(refresh_frame), Some(control_frame)) =
+                    (PhysAddr::try_new(refresh_raw), PhysAddr::try_new(control_raw))
+                {
+                    watchdogs[watchdog_count] = SbsaWatchdogInfo {
+                        refresh_frame,
+                        control_frame,
+                        gsiv,
+                        flags,
+                    };
+                    watchdog_count += 1;
+                }
+            }
+            off += plen;
+        }
+    }
+
+    Ok(GtdtInfo {
+        virtual_timer_gsiv,
+        watchdogs,
+        watchdog_count,
+    })
+}
+
 /// Normalized descriptor for a single logical CPU core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoreInfo {
@@ -1077,6 +1309,8 @@ pub struct CpuTopology {
     gic_version: u8,
     gicr_ranges: [GicRedistributorRange; MAX_GICR_RANGES],
     gicr_range_count: usize,
+    gic_its: [GicItsInfo; MAX_GIC_ITS],
+    gic_its_count: usize,
 }
 
 impl CpuTopology {
@@ -1131,6 +1365,8 @@ impl CpuTopology {
             gic_version: madt.gic_version,
             gicr_ranges: madt.gicr_ranges,
             gicr_range_count: madt.gicr_range_count,
+            gic_its: madt.gic_its,
+            gic_its_count: madt.gic_its_count,
         }
     }
 
@@ -1168,6 +1404,12 @@ impl CpuTopology {
     #[inline]
     pub fn gicr_ranges(&self) -> &[GicRedistributorRange] {
         &self.gicr_ranges[..self.gicr_range_count]
+    }
+
+    /// All ARM64 GICv3/v4 ITS controllers from MADT Type 15 (`0x0F`).
+    #[inline]
+    pub fn gic_its(&self) -> &[GicItsInfo] {
+        &self.gic_its[..self.gic_its_count]
     }
 }
 
@@ -1509,5 +1751,56 @@ mod tests {
             ],
         );
         assert_eq!(parse_dsdt_s5_sleep_types(&dsdt_nitro), Some((5, 5)));
+    }
+
+    #[test]
+    fn parse_madt_gic_its_wdat_and_gtdt_sbsa_watchdog() {
+        let mut madt_body = Vec::new();
+        madt_body.extend_from_slice(&0u32.to_le_bytes());
+        madt_body.extend_from_slice(&0u32.to_le_bytes());
+        let mut its = [0u8; 20];
+        its[0] = 15;
+        its[1] = 20;
+        its[4..8].copy_from_slice(&3u32.to_le_bytes());
+        its[8..16].copy_from_slice(&0x0808_0000u64.to_le_bytes());
+        madt_body.extend_from_slice(&its);
+        let madt = parse_madt(&finalize_sdt(b"APIC", &madt_body)).unwrap();
+        assert_eq!(madt.gic_its().len(), 1);
+        assert_eq!(madt.gic_its()[0].its_id, 3);
+        assert_eq!(madt.gic_its()[0].base_addr, PhysAddr::new(0x0808_0000));
+
+        let mut wdat_body = alloc::vec![0u8; 36 + 32];
+        wdat_body[16..20].copy_from_slice(&1000u32.to_le_bytes());
+        wdat_body[20..24].copy_from_slice(&600u32.to_le_bytes());
+        wdat_body[24..28].copy_from_slice(&1u32.to_le_bytes());
+        wdat_body[28] = 0x01;
+        wdat_body[32..36].copy_from_slice(&1u32.to_le_bytes());
+        wdat_body[36] = 0x01;
+        wdat_body[37] = 0x02;
+        wdat_body[40] = 0x01;
+        wdat_body[43] = 0x02;
+        wdat_body[44..52].copy_from_slice(&0x0444u64.to_le_bytes());
+        wdat_body[52..56].copy_from_slice(&0x0001u32.to_le_bytes());
+        wdat_body[56..60].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        let wdat = parse_wdat(&finalize_sdt(b"WDAT", &wdat_body)).unwrap();
+        assert_eq!(wdat.timer_period_ms, 1000);
+        assert_eq!(wdat.entries().len(), 1);
+        assert_eq!(wdat.entries()[0].action, 0x01);
+        assert_eq!(wdat.entries()[0].register.address, 0x0444);
+
+        let mut gtdt_body = alloc::vec![0u8; 60 + 28];
+        gtdt_body[28..32].copy_from_slice(&27u32.to_le_bytes());
+        gtdt_body[52..56].copy_from_slice(&1u32.to_le_bytes());
+        gtdt_body[56..60].copy_from_slice(&96u32.to_le_bytes());
+        gtdt_body[60] = 1;
+        gtdt_body[61..63].copy_from_slice(&28u16.to_le_bytes());
+        gtdt_body[64..72].copy_from_slice(&0x090A_0000u64.to_le_bytes());
+        gtdt_body[72..80].copy_from_slice(&0x090B_0000u64.to_le_bytes());
+        gtdt_body[80..84].copy_from_slice(&48u32.to_le_bytes());
+        let gtdt = parse_gtdt(&finalize_sdt(b"GTDT", &gtdt_body)).unwrap();
+        assert_eq!(gtdt.virtual_timer_gsiv, 27);
+        assert_eq!(gtdt.sbsa_watchdogs().len(), 1);
+        assert_eq!(gtdt.sbsa_watchdogs()[0].refresh_frame, PhysAddr::new(0x090A_0000));
+        assert_eq!(gtdt.sbsa_watchdogs()[0].control_frame, PhysAddr::new(0x090B_0000));
     }
 }

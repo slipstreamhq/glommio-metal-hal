@@ -109,6 +109,129 @@ pub struct PeImageInfo {
     pub section_count: usize,
 }
 
+/// Deterministic PE32+ binary build fingerprint extracted from COFF/Optional
+/// headers (and CodeView `RSDS` debug directory when present) for crash-dump
+/// symbolization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeBuildId {
+    /// COFF `TimeDateStamp` field.
+    pub timestamp: u32,
+    /// Optional header `SizeOfImage`.
+    pub size_of_image: u32,
+    /// 64-bit FNV-1a fingerprint over the PE/COFF + section header bytes.
+    pub header_hash: u64,
+    /// Optional 16-byte CodeView `RSDS` PDB GUID when a debug directory is present.
+    pub rsds_guid: Option<[u8; 16]>,
+    /// CodeView `RSDS` age (`0` when absent).
+    pub rsds_age: u32,
+}
+
+/// Extracts [`PeBuildId`] from an in-memory PE32+ image slice (safe, zero-alloc).
+pub fn parse_pe_build_id(image_bytes: &[u8]) -> Result<PeBuildId, PeError> {
+    if image_bytes.len() < 0x40 {
+        return Err(PeError::Truncated);
+    }
+    if &image_bytes[0..2] != b"MZ" {
+        return Err(PeError::InvalidDosSignature);
+    }
+    let pe_off = u32::from_le_bytes([
+        image_bytes[0x3C],
+        image_bytes[0x3D],
+        image_bytes[0x3E],
+        image_bytes[0x3F],
+    ]) as usize;
+    if pe_off.saturating_add(24 + 64) > image_bytes.len() {
+        return Err(PeError::Truncated);
+    }
+    if &image_bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return Err(PeError::InvalidPeSignature);
+    }
+    let coff = &image_bytes[pe_off + 4..pe_off + 24];
+    let timestamp = u32::from_le_bytes([coff[4], coff[5], coff[6], coff[7]]);
+    let opt_hdr_size = u16::from_le_bytes([coff[16], coff[17]]) as usize;
+    let opt_off = pe_off + 24;
+    if opt_hdr_size < 64 || opt_off.saturating_add(opt_hdr_size) > image_bytes.len() {
+        return Err(PeError::Truncated);
+    }
+    let magic = u16::from_le_bytes([image_bytes[opt_off], image_bytes[opt_off + 1]]);
+    if magic != 0x020B {
+        return Err(PeError::NotPe32Plus);
+    }
+    let size_of_image = u32::from_le_bytes([
+        image_bytes[opt_off + 56],
+        image_bytes[opt_off + 57],
+        image_bytes[opt_off + 58],
+        image_bytes[opt_off + 59],
+    ]);
+    let size_of_headers = u32::from_le_bytes([
+        image_bytes[opt_off + 60],
+        image_bytes[opt_off + 61],
+        image_bytes[opt_off + 62],
+        image_bytes[opt_off + 63],
+    ]) as usize;
+
+    let hash_len = size_of_headers.min(image_bytes.len()).max(opt_off + 64);
+    let mut header_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &image_bytes[..hash_len] {
+        header_hash ^= u64::from(b);
+        header_hash = header_hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    // Optional PE32+ DataDirectory[6] = IMAGE_DIRECTORY_ENTRY_DEBUG at opt_off + 112 + 6*8 = opt_off + 160.
+    let mut rsds_guid = None;
+    let mut rsds_age = 0u32;
+    if opt_hdr_size >= 168 {
+        let dbg_rva = u32::from_le_bytes([
+            image_bytes[opt_off + 160],
+            image_bytes[opt_off + 161],
+            image_bytes[opt_off + 162],
+            image_bytes[opt_off + 163],
+        ]) as usize;
+        let dbg_size = u32::from_le_bytes([
+            image_bytes[opt_off + 164],
+            image_bytes[opt_off + 165],
+            image_bytes[opt_off + 166],
+            image_bytes[opt_off + 167],
+        ]) as usize;
+        if dbg_rva != 0 && dbg_size >= 28 && dbg_rva.saturating_add(28) <= image_bytes.len() {
+            let dbg_type = u32::from_le_bytes([
+                image_bytes[dbg_rva + 12],
+                image_bytes[dbg_rva + 13],
+                image_bytes[dbg_rva + 14],
+                image_bytes[dbg_rva + 15],
+            ]);
+            let data_rva = u32::from_le_bytes([
+                image_bytes[dbg_rva + 20],
+                image_bytes[dbg_rva + 21],
+                image_bytes[dbg_rva + 22],
+                image_bytes[dbg_rva + 23],
+            ]) as usize;
+            if dbg_type == 2
+                && data_rva.saturating_add(24) <= image_bytes.len()
+                && &image_bytes[data_rva..data_rva + 4] == b"RSDS"
+            {
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(&image_bytes[data_rva + 4..data_rva + 20]);
+                rsds_guid = Some(guid);
+                rsds_age = u32::from_le_bytes([
+                    image_bytes[data_rva + 20],
+                    image_bytes[data_rva + 21],
+                    image_bytes[data_rva + 22],
+                    image_bytes[data_rva + 23],
+                ]);
+            }
+        }
+    }
+
+    Ok(PeBuildId {
+        timestamp,
+        size_of_image,
+        header_hash,
+        rsds_guid,
+        rsds_age,
+    })
+}
+
 /// Parses an in-memory PE32+ (UEFI `.efi`) image header and populates `out`
 /// with its section descriptors.
 pub fn parse_pe_sections(
